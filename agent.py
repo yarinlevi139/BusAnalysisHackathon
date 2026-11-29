@@ -16,6 +16,7 @@ from pathlib import Path
 import boto3
 from strands import Agent, tool
 from strands.models import BedrockModel
+from strands.models.bedrock import CacheConfig
 
 DB_PATH = Path(__file__).parent / "data" / "bus.db"
 MODEL_ID = "us.amazon.nova-lite-v1:0"
@@ -29,8 +30,9 @@ SYSTEM_PROMPT = """You are Bus Insights, a friendly assistant for a city bus far
 Talk with the user naturally, like a helpful colleague in a chat.
 - For greetings, small talk, thanks, or questions about what you can do, just reply conversationally. Do not call tools.
 - Only use tools when answering requires actual data from the database.
-- When you need data: call get_schema if you do not already know the tables from this conversation, write a SQLite
-  query, run it with run_sql, then answer with the concrete numbers.
+- The database schema is given at the end of this prompt - use it directly. Do NOT call get_schema unless a query
+  fails with an unknown-table or unknown-column error.
+- When you need data: write a SQLite query, run it with run_sql, then answer with the concrete numbers.
 - Prefer aggregates (COUNT, SUM, AVG, GROUP BY) over listing raw rows.
 - boarded_at is local time stored as text; use strftime / date / time functions for hour and weekday analysis.
 - If a query fails, read the error, fix the SQL and retry.
@@ -167,9 +169,28 @@ def _forward_events(**kwargs) -> None:
         _event_queue.put(("tool", tool_use["name"]))
 
 
-model = BedrockModel(model_id=MODEL_ID, region_name=REGION)
-agent = Agent(model=model, tools=[get_schema, run_sql, visualize], system_prompt=SYSTEM_PROMPT,
-              callback_handler=_forward_events)
+def _schema_for_prompt() -> str:
+    """Return the schema text to embed in the system prompt, or '' if the database is not ready yet."""
+    try:
+        return get_schema()
+    except Exception:
+        return ""
+
+
+def build_system_prompt() -> str:
+    """Instructions plus the live schema, so the agent never has to spend a turn calling get_schema."""
+    schema = _schema_for_prompt()
+    if not schema:
+        return SYSTEM_PROMPT
+    return f"{SYSTEM_PROMPT}\n\nDatabase schema:\n{schema}"
+
+
+# cache_config strategy='auto' detects whether the model/region supports Bedrock prompt caching and, if so,
+# caches the (static) system prompt + schema and the tool definitions so they are not re-billed every turn.
+model = BedrockModel(model_id=MODEL_ID, region_name=REGION,
+                     cache_config=CacheConfig(strategy="auto", tools_ttl=True))
+agent = Agent(model=model, tools=[get_schema, run_sql, visualize],
+              system_prompt=build_system_prompt(), callback_handler=_forward_events)
 
 
 class _TagFilter:
