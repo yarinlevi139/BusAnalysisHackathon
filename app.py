@@ -6,7 +6,9 @@ Run from this folder:
 import pandas as pd
 import streamlit as st
 
-from agent import MAX_ROWS, QUERY_LOG, agent as chat_agent, ask_stream, check_setup, execute_query, get_schema
+from agent import (CHART_LOG, MAX_ROWS, QUERY_LOG, agent as chat_agent, ask_stream,
+                   check_setup, execute_query, get_schema)
+from charts import render_charts
 
 st.set_page_config(page_title="Bus Insights", page_icon="🚌", layout="centered")
 
@@ -36,7 +38,8 @@ SUGGESTIONS = [
     "What share of fares are free transfers, by rider type?",
     "What can you help me with?",
 ]
-TOOL_LABELS = {"get_schema": "Looking at the database schema...", "run_sql": "Querying the database..."}
+TOOL_LABELS = {"get_schema": "Looking at the database schema...", "run_sql": "Querying the database...",
+               "visualize": "Building a chart..."}
 
 
 def show_query_result(query: dict, toggle_key: str) -> None:
@@ -64,8 +67,8 @@ def show_queries(queries: list[dict], key_prefix: str) -> None:
             show_query_result(query, toggle_key=f"{key_prefix}-{number}")
 
 
-def stream_reply(prompt: str) -> tuple[str, list[dict]]:
-    """Show the assistant's reply as it is generated. Returns the final text and the SQL it ran."""
+def stream_reply(prompt: str) -> tuple[str, list[dict], list[dict]]:
+    """Show the assistant's reply as it streams. Returns the text, the SQL it ran, and its charts."""
     status = st.empty()
     body = st.empty()
     status.caption("Thinking...")
@@ -81,7 +84,10 @@ def stream_reply(prompt: str) -> tuple[str, list[dict]]:
         text += f"\n\nRequest failed: {type(err).__name__}: {err}"
     status.empty()
     body.markdown(text)
-    return text.strip(), list(QUERY_LOG)
+    charts = list(CHART_LOG)
+    if charts:
+        render_charts(charts)
+    return text.strip(), list(QUERY_LOG), charts
 
 
 def chat_view() -> None:
@@ -104,18 +110,21 @@ def chat_view() -> None:
     for index, message in enumerate(st.session_state.messages):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+            if message.get("charts"):
+                render_charts(message["charts"], key_prefix=f"msg{index}")
             if message["queries"]:
                 show_queries(message["queries"], key_prefix=f"msg{index}")
 
     if prompt:
-        st.session_state.messages.append({"role": "user", "content": prompt, "queries": []})
+        st.session_state.messages.append({"role": "user", "content": prompt, "queries": [], "charts": []})
         with st.chat_message("user"):
             st.markdown(prompt)
         with st.chat_message("assistant"):
-            answer, queries = stream_reply(prompt)
+            answer, queries, charts = stream_reply(prompt)
             if queries:
                 show_queries(queries, key_prefix=f"msg{len(st.session_state.messages)}")
-        st.session_state.messages.append({"role": "assistant", "content": answer, "queries": queries})
+        st.session_state.messages.append(
+            {"role": "assistant", "content": answer, "queries": queries, "charts": charts})
 
 
 def sql_view() -> None:

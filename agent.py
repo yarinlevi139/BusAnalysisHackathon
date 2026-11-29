@@ -21,6 +21,8 @@ DB_PATH = Path(__file__).parent / "data" / "bus.db"
 MODEL_ID = "us.amazon.nova-lite-v1:0"
 REGION = "us-east-1"
 MAX_ROWS = 100
+MAX_CHART_ROWS = 5000  # chart data is rendered, not sent to the model, so it can hold more rows
+CHART_TYPES = ("table", "bar", "pie", "line", "heatmap", "map")
 
 SYSTEM_PROMPT = """You are Bus Insights, a friendly assistant for a city bus fare-tap dataset (all data is fabricated).
 
@@ -33,7 +35,19 @@ Talk with the user naturally, like a helpful colleague in a chat.
 - boarded_at is local time stored as text; use strftime / date / time functions for hour and weekday analysis.
 - If a query fails, read the error, fix the SQL and retry.
 - Keep answers concise and readable. Use short paragraphs, bullet points or small markdown tables. Do not paste SQL
-  into the answer unless the user asks for it. Briefly mention any assumptions you made."""
+  into the answer unless the user asks for it. Briefly mention any assumptions you made.
+
+When a chart makes the answer clearer than numbers alone, call the visualize tool. The chart renders in the app,
+so always describe the key takeaway in words too - never just say "see the chart". Pick the chart_type that fits:
+- bar     ranking or comparing categories (busiest lines, fares by rider type). x=category, y=number.
+- pie     parts of a whole with a handful of slices (share of payment methods). x=label, y=number.
+- line    a value over time or across the hours of a day. x=time/hour, y=number, color=optional series.
+- heatmap a matrix of two categories (hour-of-day vs weekday ridership). x and y=categories, color=number.
+- map     anything geographic (boardings per stop). The SQL must return latitude and longitude columns; pass
+          x=the latitude column, y=the longitude column, color=an optional weight column.
+- table   when the raw rows themselves are the point.
+Write SQL that returns exactly the columns the chart needs, already aggregated, with clear names so x/y/color
+refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough."""
 
 
 def _connect() -> sqlite3.Connection:
@@ -61,21 +75,21 @@ def get_schema() -> str:
 QUERY_LOG: list[dict] = []
 
 
-def execute_query(query: str) -> dict:
-    """Run a read-only query and return its columns, rows (capped) and any error."""
+def execute_query(query: str, max_rows: int = MAX_ROWS) -> dict:
+    """Run a read-only query and return its columns, rows (capped at max_rows) and any error."""
     conn = _connect()
     try:
         cursor = conn.execute(query)
         columns = [d[0] for d in cursor.description or []]
         if not columns:
             return {"sql": query, "columns": [], "rows": [], "truncated": False, "error": None}
-        fetched = cursor.fetchmany(MAX_ROWS + 1)
+        fetched = cursor.fetchmany(max_rows + 1)
     except sqlite3.Error as err:
         return {"sql": query, "columns": [], "rows": [], "truncated": False, "error": str(err)}
     finally:
         conn.close()
-    return {"sql": query, "columns": columns, "rows": fetched[:MAX_ROWS],
-            "truncated": len(fetched) > MAX_ROWS, "error": None}
+    return {"sql": query, "columns": columns, "rows": fetched[:max_rows],
+            "truncated": len(fetched) > max_rows, "error": None}
 
 
 @tool
@@ -99,6 +113,46 @@ def run_sql(query: str) -> str:
     return "\n".join(output)
 
 
+CHART_LOG: list[dict] = []
+
+
+@tool
+def visualize(chart_type: str, sql: str, title: str = "",
+              x: str = "", y: str = "", color: str = "") -> str:
+    """Render a chart in the app from a SQL query. Also describe the takeaway in your written answer.
+
+    Args:
+        chart_type: one of table, bar, pie, line, heatmap, map.
+        sql: a single SELECT returning exactly the columns the chart needs, already aggregated.
+        title: a short, specific chart title.
+        x: result column for the x-axis / category / pie label (the latitude column for a map). Omit for a table.
+        y: result column for the y-axis / numeric value (the longitude column for a map). Omit for a table.
+        color: optional result column for the series / heatmap intensity / map weight.
+    """
+    chart_type = chart_type.strip().lower()
+    x, y, color = x.strip(), y.strip(), color.strip()
+    if chart_type not in CHART_TYPES:
+        return f"Unknown chart_type '{chart_type}'. Choose one of: {', '.join(CHART_TYPES)}."
+    result = execute_query(sql, max_rows=MAX_CHART_ROWS)
+    if result["error"]:
+        return f"SQL error building the chart: {result['error']}. Fix the query and try again."
+    if not result["columns"]:
+        return "That query returned no result set, so there is nothing to chart."
+    if not result["rows"]:
+        return "That query returned no rows, so there is nothing to chart. Loosen the filters and retry."
+    missing = [name for name in (x, y, color) if name and name not in result["columns"]]
+    if missing:
+        return (f"Columns {missing} are not in the query result {result['columns']}. "
+                "Use the exact column names from your SELECT.")
+    CHART_LOG.append({
+        "chart_type": chart_type, "title": title.strip(),
+        "x": x, "y": y, "color": color, "sql": sql,
+        "columns": result["columns"], "rows": result["rows"], "truncated": result["truncated"],
+    })
+    return (f"Chart ready: a {chart_type} titled {title.strip()!r} with {len(result['rows'])} row(s). "
+            "Now state the takeaway in words for the user.")
+
+
 _event_queue: queue.Queue | None = None
 
 
@@ -114,7 +168,7 @@ def _forward_events(**kwargs) -> None:
 
 
 model = BedrockModel(model_id=MODEL_ID, region_name=REGION)
-agent = Agent(model=model, tools=[get_schema, run_sql], system_prompt=SYSTEM_PROMPT,
+agent = Agent(model=model, tools=[get_schema, run_sql, visualize], system_prompt=SYSTEM_PROMPT,
               callback_handler=_forward_events)
 
 
@@ -228,9 +282,11 @@ def _stream_turn(prompt: str) -> Iterator[tuple[str, str]]:
 def ask_stream(question: str) -> Iterator[tuple[str, str]]:
     """Stream the agent's reply as ("text", chunk) and ("tool", name) events.
 
-    The SQL queries run during the reply are available in QUERY_LOG afterwards.
+    The SQL queries run during the reply are available in QUERY_LOG afterwards, and any charts the
+    model asked for are in CHART_LOG.
     """
     QUERY_LOG.clear()
+    CHART_LOG.clear()
     has_text = False
     for event in _stream_turn(question):
         has_text = has_text or (event[0] == "text" and bool(event[1].strip()))
@@ -244,7 +300,7 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
         yield ("text", "The model returned no answer. Try asking the question again.")
 
 
-def ask(question: str) -> tuple[str, list[dict]]:
-    """Ask the agent a question. Returns its answer and the SQL queries it ran."""
+def ask(question: str) -> tuple[str, list[dict], list[dict]]:
+    """Ask the agent a question. Returns its answer, the SQL queries it ran, and any charts it built."""
     answer = "".join(value for kind, value in ask_stream(question) if kind == "text")
-    return answer.strip(), list(QUERY_LOG)
+    return answer.strip(), list(QUERY_LOG), list(CHART_LOG)
