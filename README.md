@@ -1,40 +1,50 @@
-# Bus Insights
+# Bus Insights: Correct passenger journey ranking from real AWS RDS data
 
-A fabricated bus fare-tap dataset in SQLite, plus a Strands agent that answers questions about it by writing SQL.
+This patch fixes the model's incorrect use of `MAX("Ride"."id")` / vehicle trip IDs to decide which journey was most used. **A passenger journey means a boarding GPS cluster → an alighting GPS cluster, counted with `COUNT(*)` over matching `Ride` records.**
 
-## Data
+## What changed
 
-`python generate_data.py` writes `data/bus.db` (45 days, 8 lines, 60 stops, 6,000 cards). Every card number, rider, and GPS point is invented.
+- **agent.py:** For recognized questions like *"Which trip was most taken?"*, *"Show top 10 popular journeys"*, *"Cluster stops within 250 meters"* and *"Where should I order a shuttle?"*, the app **routes directly to the verified geographic analysis function before involving the language model**. The model cannot substitute the highest record ID as a ranking. Non-geographic questions still use the Strands AI agent.
+- **journey_intents.py (NEW, required):** Classifies these requests, parses explicit top-N, radius, dates and shuttle seats, and formats the answer from computed counts. It is not an AI-generated estimate.
+- **geo_insights.py:** Counts actual ride records from `Ride` by geographic bin for **both** the boarding coordinate (`bordingPointLat`, `bordingPointLon`) and destination coordinate (`destinationLat`, `destinationLon`). Validates text coordinates, falls back to `Stops` coordinates for invalid/missing ride data. Real named stops in each geographic cell are grouped for map labels; **IDs are only for naming stops, never ranking journeys**.
+- **app.py:** The SQL console's default query now groups GPS coordinates (approximately 250 m), instead of grouping the departure/destination stop IDs. The chat continues to show an OpenStreetMap journey map automatically.
+- **charts.py:** Uses Folium + free OpenStreetMap (no map API key); unchanged relative to the existing-RDS version.
+- **db.py:** Uses your existing `.env` and read-only PostgreSQL RDS connection. No data is written, imported, or created.
 
-| Table | Contents |
-| --- | --- |
-| `boardings` | One row per tap: card, line, trip, vehicle, direction, stop, `boarded_at`, GPS lat/lon, payment method, fare, transfer flag |
-| `cards` | Card number and rider type (adult, student, senior, occasional) |
-| `lines` / `stops` / `line_stops` | Bus lines, stop locations and zones, and each line's stop order |
-| `daily_weather` | Daily condition, temperature, and rain (rain raises ridership) |
+## Install
 
-## Run
+Copy the project files into your Streamlit project, **including the new `journey_intents.py` file**. Preserve your existing `.env` configuration; don't replace it with `.env.example`.
 
 ```bash
-pip install strands-agents strands-agents-tools boto3 streamlit pandas
-python generate_data.py
-export AWS_BEARER_TOKEN_BEDROCK="<your Bedrock API key>"   # same terminal as the next step
+python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app opens at http://localhost:8501. Use the sidebar to switch between two views:
+Make sure your VPN is connected if RDS is private. **Do not run `generate_data.py`** for your real RDS database. The project uses existing `Ride` and `Stops` tables as-is.
 
-- **Chat**: a ChatGPT-style conversation with the input pinned at the bottom. Replies stream in as they are written. The assistant chats normally and only queries the database when a question needs data; when a chart makes the answer clearer it draws one inline. Those answers have a **Show SQL** expander with the SQL it ran and a **Show data** toggle for the rows (capped at 100). **New chat** clears the conversation.
-- **SQL console**: run your own read-only SQL against `data/bus.db`.
+## Questions to try
 
-Example questions: "Which stop has the most boardings on weekday mornings?", "Chart boardings by line", "Show ridership by hour of day", "Map the busiest stops", "What share of fares are free transfers, by rider type?"
+- `Which trip was most taken? Show it on the map.`
+- `Show the top 10 boarding-to-destination journeys within 250 meters.`
+- `Find 5 most popular trips from 2026-11-01 to 2026-11-30.`
+- `Where should I order a 20-seat shuttle? Show peak-hour demand.`
 
-## Charts
+Each geographical answer provides the **origin and destination names (approximate), GPS center coordinates, counted Ride records, and an interactive map**. Click **Show SQL** in the chat to inspect the actual aggregation (the SQL executor uses bound parameters).
 
-The agent has a `visualize` tool: it passes a chart type, a SQL query, and which result columns map to x / y / color, and the app renders it. Chart data is read straight from SQLite (up to 5,000 rows) instead of being piped through the model.
+## Method and limitations
 
-- `bar`, `pie`, `line`, `heatmap`, `table` render with **Altair**; `map` renders with **pydeck**.
-- Both libraries ship with Streamlit, so there is no extra dependency to install.
-- [charts.py](charts.py) holds the rendering logic and uses a validated, colourblind-safe palette.
+- **No trip ID, record ID, route ID, or stop ID** is used as the OD key. The key is geographic origin cell + destination cell, determined independently from all four GPS coordinates.
+- 250 m (configurable) is a **conservative maximum diagonal for each geographic grid cell**, not DBSCAN. Stops on opposite sides of a grid boundary can end up in separate clusters even if nearby. This avoids giant chain-linked clusters. Actual catalog stops inside each cell are listed together.
+- The leading pair is ranked by the number of `Ride` records with valid geographic locations, **not the number of unique people**. Some records may represent unusual activity; check your `Ride` business rules before dispatching vehicles.
+- Locations for boarding/alighting come from `Ride` where present; `Stops` is a fallback and provides nearby stop names. Stops shown as names are geographic matches, **not verified actual boarding locations for every ride**.
+- No journey distance along roads or existing service load/crowding is known. Map lines are visual connections, not road routes. The shuttle tool provides a demand-only screening, not confirmed vehicle orders.
+- The SQL may scan many `Ride` records and can exceed your statement timeout on a very large RDS table; specify a narrower date range, or ask your DBA to create optimized read-only views/indexes for repeated analysis.
 
-The SQL connection is read-only. You can also open `data/bus.db` in any SQLite client. `agent.py` can still be imported on its own; it exposes `ask()` (returning the answer, the SQL queries and the charts), `ask_stream()` and `check_setup()`.
+## Offline tests
+
+```bash
+python tests/test_od_routing.py
+python tests/test_geo_sql.py
+```
+
+The tests mock PostgreSQL and Bedrock; they check that the key user question **does not invoke the language model**, that a map specification is emitted, that the SQL counts geographic OD groups, and that shuttle routing remains intact. These tests **do not** verify connectivity, counts, or map tiles against your private AWS RDS environment.

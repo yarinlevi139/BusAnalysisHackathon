@@ -1,102 +1,118 @@
-"""Chat with a Strands agent about the fabricated bus ridership database.
+"""Chat with a Strands agent about the existing Israeli AWS RDS database.
 
 Setup:
-    pip install strands-agents strands-agents-tools boto3
-    export AWS_BEARER_TOKEN_BEDROCK="<your Bedrock API key>"
-    python generate_data.py   # once, creates data/bus.db
+    python -m pip install -r requirements.txt
+    # Configure PGHOST (defaults to provided RDS), PGDATABASE, PGUSER, PGPASSWORD.
+    # PostgreSQL must have the existing "Ride" and "Stops" tables.
     streamlit run app.py
 """
 import os
+import json
 import queue
-import sqlite3
 import threading
 from collections.abc import Iterator
-from pathlib import Path
 
 import boto3
+import psycopg
+from db import connect_readonly, healthcheck, DatabaseConfigurationError
 from strands import Agent, tool
 from strands.models import BedrockModel
 from strands.models.bedrock import CacheConfig
+from journey_intents import classify_geographic_request, format_cluster_answer
+from geo_insights import (
+    analyze_cluster_trips as calculate_cluster_routes,
+    recommend_shuttle_routes as calculate_shuttle_plan,
+)
 
-DB_PATH = Path(__file__).parent / "data" / "bus.db"
 MODEL_ID = "us.amazon.nova-lite-v1:0"
 REGION = "us-east-1"
 MAX_ROWS = 100
 MAX_CHART_ROWS = 5000  # chart data is rendered, not sent to the model, so it can hold more rows
 CHART_TYPES = ("table", "bar", "pie", "line", "heatmap", "map")
 
-SYSTEM_PROMPT = """You are Bus Insights, a friendly assistant for a city bus fare-tap dataset (all data is fabricated).
+SYSTEM_PROMPT = """You are Bus Insights, a data analyst connected to an EXISTING real PostgreSQL database in Israel.
+Use the user's actual PostgreSQL schema; DO NOT request synthetic data imports. Data is not fabricated.
+Tables and column names are CASE-SENSITIVE: ALWAYS use quoted "Ride", "Stops", "Routes".
 
-Talk with the user naturally, like a helpful colleague in a chat.
-- For greetings, small talk, thanks, or questions about what you can do, just reply conversationally. Do not call tools.
-- Only use tools when answering requires actual data from the database.
-- The database schema is given at the end of this prompt - use it directly. Do NOT call get_schema unless a query
-  fails with an unknown-table or unknown-column error.
-- When you need data: write a SQLite query, run it with run_sql, then answer with the concrete numbers.
-- Prefer aggregates (COUNT, SUM, AVG, GROUP BY) over listing raw rows.
-- boarded_at is local time stored as text; use strftime / date / time functions for hour and weekday analysis.
-- If a query fails, read the error, fix the SQL and retry.
-- Keep answers concise and readable. Use short paragraphs, bullet points or small markdown tables. Do not paste SQL
-  into the answer unless the user asks for it. Briefly mention any assumptions you made.
+Important: "Ride" records journeys/ride events, each row includes boarding and destination coordinates:
+- "Ride"."bordingPointLat", "Ride"."bordingPointLon" (the typo 'bording' is real)
+- "Ride"."destinationLat", "Ride"."destinationLon"
+- "Ride"."date" is a timestamp; "departureStopId" and "destinationStopId" optionally reference "Stops"."stopId".
+- The Ride location columns are VARCHAR. Validate numeric strings before casting to FLOAT.
+- "Stops" contains "stopLat", "stopLon", "stopName", "city" (also VARCHAR coordinates).
+- "Routes" contains routeId, routeShortName; Ride may reference routeId.
+- GTFS "Trips"."tripId" is a VEHICLE schedule ID and is NOT a passenger origin->destination journey.
+- Do not use 'boardings', 'stops', 'trip_id', 'boarded_at' or SQLite syntax: those do NOT describe this database.
 
-When a chart makes the answer clearer than numbers alone, call the visualize tool. The chart renders in the app,
-so always describe the key takeaway in words too - never just say "see the chart". Pick the chart_type that fits:
-- bar     ranking or comparing categories (busiest lines, fares by rider type). x=category, y=number.
-- pie     parts of a whole with a handful of slices (share of payment methods). x=label, y=number.
-- line    a value over time or across the hours of a day. x=time/hour, y=number, color=optional series.
-- heatmap a matrix of two categories (hour-of-day vs weekday ridership). x and y=categories, color=number.
-- map     anything geographic (boardings per stop). The SQL must return latitude and longitude columns; pass
-          x=the latitude column, y=the longitude column, color=an optional weight column.
-- table   when the raw rows themselves are the point.
-Write SQL that returns exactly the columns the chart needs, already aggregated, with clear names so x/y/color
-refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough."""
+When asked 'most taken trip', 'where do people board and alight', or to map journeys,
+ALWAYS call analyze_cluster_trips; it groups by geographic boarding->destination areas, not vehicle trip ID.
+When asked where/when to order a shuttle, ALWAYS call recommend_shuttle_routes;
+tell users that recommendations are preliminary demand-only screens, not confirmed unmet capacity.
+NEVER answer journey popularity with MAX("Ride"."id"), ORDER BY id DESC, or COUNT of a trip ID.
+Always calculate COUNT(*) grouped by geographical origin and destination CLUSTERS.
+Ranking is by Ride records, NOT unique passengers. Some records may be incomplete or have missing coordinates.
+A nearest named stop is an approximate location and must not be called a verified boarding point.
 
+Stop clusters are spatial grid cells with conservative maximum diameter of radius_m. Adjacent cells
+can split near stops: do not claim DBSCAN or exact complete-linkage. The map connector is NOT a road route.
+The top-journies cluster-marker statistics are counts within the displayed top journeys, not all rides.
+Shuttle planning uses workdays Sunday–Thursday and averaged peak-hour rides over the calendar date span.
+Vehicle count, existing services, free seats, operating costs and passenger identities are not known.
+There is no duration, transfer, or fare field in the user-provided Ride schema; do not invent those metrics.
 
-def _connect() -> sqlite3.Connection:
-    # Read-only connection: the agent cannot modify the data even if it writes a bad statement.
-    return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+Use only SELECT with PostgreSQL syntax for SQL tools. Prefer aggregate counts, avoid selecting any
+passenger names, account IDs, or other personal information. Never expose passenger-level records.
+For an ordinary greeting do not call tools. When data is required always call a tool, never invent counts.
+For charts use visualize. Map charts render with free OpenStreetMap tiles, no API key.
+If a query fails, fix it based on the reported error. Be concise, distinguish estimates from facts.
+"""
 
 
 @tool
 def get_schema() -> str:
-    """Return every table in the bus database with its columns and types. Call this before writing SQL."""
-    conn = _connect()
-    try:
-        tables = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
-        lines = []
-        for table in tables:
-            columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
-            column_text = ", ".join(f"{c[1]} {c[2]}" for c in columns)
-            lines.append(f"{table}({column_text})")
-        return "\n".join(lines)
-    finally:
-        conn.close()
+    """List accessible tables and columns in the configured PostgreSQL schema."""
+    schema = os.environ.get("PGSCHEMA", "public")
+    sql = """SELECT table_name, column_name, data_type
+             FROM information_schema.columns
+             WHERE table_schema = %s
+             ORDER BY table_name, ordinal_position"""
+    with connect_readonly() as conn:
+        records = conn.execute(sql, (schema,)).fetchall()
+    grouped: dict[str, list[str]] = {}
+    for table, column, dtype in records:
+        grouped.setdefault(table, []).append(f"{column} {dtype}")
+    return "\n".join(f"{table}({', '.join(cols)})"
+                     for table, cols in grouped.items()) or f"No accessible tables in schema {schema}."
 
 
 QUERY_LOG: list[dict] = []
 
 
 def execute_query(query: str, max_rows: int = MAX_ROWS) -> dict:
-    """Run a read-only query and return its columns, rows (capped at max_rows) and any error."""
-    conn = _connect()
+    """Execute one SELECT/WITH query against PostgreSQL in a read-only session."""
+    query = query.strip()
+    # Avoid multi-statement execution. The server also enforces read-only transactions.
+    normalized = query.rstrip(";").strip()
+    if (not normalized or ";" in normalized or
+            not normalized.lower().startswith(("select ", "select\n", "with ", "with\n"))):
+        return {"sql": query, "columns": [], "rows": [], "truncated": False,
+                "error": "Only a single PostgreSQL SELECT or WITH ... SELECT statement is allowed."}
     try:
-        cursor = conn.execute(query)
-        columns = [d[0] for d in cursor.description or []]
-        if not columns:
-            return {"sql": query, "columns": [], "rows": [], "truncated": False, "error": None}
-        fetched = cursor.fetchmany(max_rows + 1)
-    except sqlite3.Error as err:
-        return {"sql": query, "columns": [], "rows": [], "truncated": False, "error": str(err)}
-    finally:
-        conn.close()
-    return {"sql": query, "columns": columns, "rows": fetched[:max_rows],
-            "truncated": len(fetched) > max_rows, "error": None}
+        with connect_readonly() as conn:
+            with conn.cursor() as cur:
+                cur.execute(normalized)
+                columns = [d.name for d in cur.description or []]
+                rows = cur.fetchmany(max_rows + 1) if columns else []
+        return {"sql": normalized, "columns": columns, "rows": rows[:max_rows],
+                "truncated": len(rows) > max_rows, "error": None}
+    except (psycopg.Error, DatabaseConfigurationError, OSError) as err:
+        return {"sql": normalized, "columns": [], "rows": [],
+                "truncated": False, "error": str(err)}
 
 
 @tool
 def run_sql(query: str) -> str:
-    """Run a read-only SQLite query on the bus database and return the result rows.
+    """Run read-only PostgreSQL SQL on the configured AWS RDS database.
 
     Args:
         query: A single SELECT (or WITH ... SELECT) statement. Results are capped at 100 rows.
@@ -116,6 +132,19 @@ def run_sql(query: str) -> str:
 
 
 CHART_LOG: list[dict] = []
+
+
+def _log_geo_report(report: dict, title: str) -> None:
+    """Shared audit trail for model-tool and deterministic-chat geographic queries."""
+    CHART_LOG.append({"chart_type": "od_map", "title": title, "analysis": report})
+    QUERY_LOG.append({
+        "sql": report["source_sql"], "params": report["source_params"],
+        "columns": ["origin_cluster", "destination_cluster", "ride_records", "busiest_hour"],
+        "rows": [(r["origin_cluster"], r["destination_cluster"], r["rides"],
+                  r["busiest_hour"]) for r in report["routes"]],
+        "truncated": False, "error": None,
+    })
+
 
 
 @tool
@@ -155,6 +184,94 @@ def visualize(chart_type: str, sql: str, title: str = "",
             "Now state the takeaway in words for the user.")
 
 
+
+@tool
+def analyze_cluster_trips(
+    radius_m: int = 250,
+    top_n: int = 10,
+    include_local: bool = False,
+    date_from: str = "",
+    date_to: str = "",
+) -> str:
+    """Rank origin-coordinate to destination-coordinate journeys from the existing Ride table,
+    grouping nearby coordinates into small geographic cells, and draw OpenStreetMap in chat.
+
+    Args:
+        radius_m: Maximum grid cell diagonal in meters, 50..3000 (default 250).
+        top_n: Number of ranked OD cluster pairs shown, 1..30.
+        include_local: Include journeys whose origin and destination are inside the same cluster.
+        date_from: Optional YYYY-MM-DD.
+        date_to: Optional YYYY-MM-DD.
+    """
+    try:
+        report = calculate_cluster_routes(radius_m=radius_m, top_n=top_n,
+                                          include_local=include_local,
+                                          date_from=date_from, date_to=date_to)
+    except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
+        return f"Geographic analysis failed: {err}"
+    _log_geo_report(report, "Most popular passenger journeys in Israel")
+    return json.dumps({
+        "map_rendered_in_chat": True,
+        "summary": report["summary"],
+        "top_journeys": [{"rank": r["rank"], "from_cluster": r["origin_cluster"],
+                          "to_cluster": r["destination_cluster"],
+                          "passenger_rides": r["rides"],
+                          "pickup_stop": r["pickup_stop_name"],
+                          "dropoff_stop": r["dropoff_stop_name"],
+                          "peak_hour": r["busiest_hour"]} for r in report["routes"]],
+        "notes": report["notes"]}, ensure_ascii=False)
+
+
+@tool
+def recommend_shuttle_routes(
+    radius_m: int = 250,
+    top_n: int = 8,
+    shuttle_capacity: int = 20,
+    date_from: str = "",
+    date_to: str = "",
+) -> str:
+    """Recommend hypothetical shuttle pickup/dropoff stops and departure cadence.
+
+    Uses real Ride coordinates from existing AWS RDS tables.
+    Ranks directed geographic OD cluster pairs by average Sunday-Thursday
+    riders in the busiest clock hour; excludes intra-cluster journeys.
+    Displays the recommended OD links on an OpenStreetMap chat map.
+    Important: these are preliminary demand screens, not proof of unmet transit needs.
+
+    Args:
+        radius_m: Maximum distance between stops in a cluster, metres (default 250).
+        top_n: Number of suggested OD corridors, 1..30.
+        shuttle_capacity: Assumed passengers carried by one shuttle departure, 5..100.
+        date_from: Optional YYYY-MM-DD.
+        date_to: Optional YYYY-MM-DD.
+    """
+    try:
+        report = calculate_shuttle_plan(radius_m=radius_m, top_n=top_n,
+                                        shuttle_capacity=shuttle_capacity,
+                                        date_from=date_from, date_to=date_to)
+    except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
+        return f"Shuttle screening failed: {err}"
+    _log_geo_report(report, "Potential shuttle corridors · RDS ride records")
+    return json.dumps({
+        "map_rendered_in_chat": True,
+        "mode": "preliminary shuttle screening using RDS Ride records",
+        "assumed_shuttle_capacity": shuttle_capacity,
+        "israeli_workdays": report["workdays"],
+        "corridors": [{
+            "rank": r["rank"], "pickup": r["pickup_stop_name"],
+            "dropoff": r["dropoff_stop_name"],
+            "from_cluster": r["origin_cluster"], "to_cluster": r["destination_cluster"],
+            "peak_time": r["peak_window"],
+            "average_weekday_peak_riders_per_hour": r["average_weekday_peak_riders_per_hour"],
+            "total_ride_records": r["rides"],
+            "suggested_departures_per_peak_hour": r["suggested_departures_per_peak_hour"],
+            "suggested_headway_minutes": r["suggested_headway_minutes"],
+            "review_status": r["screening_status"],
+        } for r in report["routes"]],
+        "limitations": report["notes"],
+    }, ensure_ascii=False)
+
+
 _event_queue: queue.Queue | None = None
 
 
@@ -170,11 +287,15 @@ def _forward_events(**kwargs) -> None:
 
 
 def _schema_for_prompt() -> str:
-    """Return the schema text to embed in the system prompt, or '' if the database is not ready yet."""
+    """Embed a compact, relevant portion of the live schema in the agent prompt."""
     try:
-        return get_schema()
+        schema = get_schema()
+        return "\n".join(line for line in schema.splitlines()
+                         if line.startswith(('Ride(', 'Stops(', 'Routes(', 'Route(',
+                                             'RideType(', 'StopTimes(', 'BusStation(')))
     except Exception:
         return ""
+
 
 
 def build_system_prompt() -> str:
@@ -189,7 +310,7 @@ def build_system_prompt() -> str:
 # caches the (static) system prompt + schema and the tool definitions so they are not re-billed every turn.
 model = BedrockModel(model_id=MODEL_ID, region_name=REGION,
                      cache_config=CacheConfig(strategy="auto", tools_ttl=True))
-agent = Agent(model=model, tools=[get_schema, run_sql, visualize],
+agent = Agent(model=model, tools=[get_schema, run_sql, visualize, analyze_cluster_trips, recommend_shuttle_routes],
               system_prompt=build_system_prompt(), callback_handler=_forward_events)
 
 
@@ -240,13 +361,36 @@ class _TagFilter:
 
 
 def check_setup() -> str | None:
-    """Return a message describing what is missing, or None if the chatbot can run."""
-    if not DB_PATH.exists():
-        return f"Database not found at {DB_PATH}. Run `python generate_data.py` first."
+    """Validate connectivity and required existing tables without trying to import or write data."""
+    try:
+        healthcheck()
+        with connect_readonly() as conn:
+            schema = os.environ.get("PGSCHEMA", "public")
+            cols = conn.execute("""SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema=%s AND table_name IN ('Ride','Stops')""",
+                (schema,)).fetchall()
+        by_table = {}
+        for table, column in cols:
+            by_table.setdefault(table, set()).add(column)
+        must_have = {
+            'Ride': {'date', 'bordingPointLat', 'bordingPointLon',
+                     'destinationLat', 'destinationLon',
+                     'departureStopId', 'destinationStopId'},
+            'Stops': {'stopId', 'stopName', 'stopLat', 'stopLon', 'city'},
+        }
+        for table, required in must_have.items():
+            missing = sorted(required - by_table.get(table, set()))
+            if missing:
+                return (f'Connected to PostgreSQL, but {schema}."{table}" is missing '
+                        f'columns: {", ".join(missing)}. Check PGSCHEMA and database schema.')
+    except (DatabaseConfigurationError, psycopg.Error, OSError) as err:
+        return f"PostgreSQL setup/connection failed: {err}"
     if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK") and boto3.Session().get_credentials() is None:
-        return ("No Bedrock credentials found. Run `export AWS_BEARER_TOKEN_BEDROCK=\"<your key>\"` "
-                "in the same terminal, then start the app again.")
+        return ("No Bedrock credentials found. Set AWS_BEARER_TOKEN_BEDROCK or configure AWS credentials "
+                "before starting the chatbot.")
     return None
+
 
 
 FOLLOW_UP = "Using the query results above, state the final answer in plain English with the concrete numbers."
@@ -308,6 +452,36 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
     """
     QUERY_LOG.clear()
     CHART_LOG.clear()
+
+    # A weak model can mistake MAX(id) or a scheduled vehicle trip ID for the
+    # most common passenger OD journey. Bypass the LLM entirely for recognized
+    # geographic ranking / shuttle queries so the answer is always calculated.
+    request = classify_geographic_request(question)
+    if request is not None:
+        yield ("tool", "recommend_shuttle_routes" if request.mode == "shuttles"
+               else "analyze_cluster_trips")
+        try:
+            if request.mode == "shuttles":
+                report = calculate_shuttle_plan(
+                    radius_m=request.radius_m, top_n=request.top_n,
+                    shuttle_capacity=request.capacity,
+                    date_from=request.date_from, date_to=request.date_to,
+                )
+                title = "Potential shuttle corridors · live Ride records"
+            else:
+                report = calculate_cluster_routes(
+                    radius_m=request.radius_m, top_n=request.top_n,
+                    include_local=request.include_local,
+                    date_from=request.date_from, date_to=request.date_to,
+                )
+                title = "Most popular origin → destination passenger journeys"
+            _log_geo_report(report, title)
+            yield ("text", format_cluster_answer(report, shuttle=request.mode == "shuttles"))
+        except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
+            yield ("text", f"Geographic journey analysis failed: {err}. "
+                           "No journey ranking has been calculated.")
+        return
+
     has_text = False
     for event in _stream_turn(question):
         has_text = has_text or (event[0] == "text" and bool(event[1].strip()))
