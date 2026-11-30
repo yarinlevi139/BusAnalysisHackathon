@@ -16,6 +16,18 @@ st.markdown("""
 .welcome { text-align: center; margin-top: 7vh; margin-bottom: 2rem; }
 .welcome h1 { font-size: 2.2rem; font-weight: 650; }
 .welcome p { color: #8a8a8a; }
+
+/* Hide the red cluster-distance slider (including its label and spacing). */
+[data-testid="stElementContainer"]:has([data-testid="stSlider"]),
+[data-testid="stSlider"] {
+    display: none !important;
+}
+
+/* Hide the large journey/area/date metrics and remove their entire row. */
+[data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [data-testid="stMetric"]),
+[data-testid="stMetric"] {
+    display: none !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -37,6 +49,7 @@ TOOL_LABELS = {
     "get_schema": "Checking database schema...",
     "run_sql": "Querying the database...",
     "visualize": "Building a chart...",
+    "show_user_table": "Preparing a short, readable table...",
     "analyze_cluster_trips": "Clustering stops and calculating passenger routes...",
     "recommend_shuttle_routes": "Estimating peak demand and shuttle pickup points...",
 }
@@ -49,7 +62,7 @@ def show_query_result(query: dict, toggle_key: str) -> None:
     if not query.get("columns"):
         st.caption("No result set.")
         return
-    if st.toggle("Show data", key=toggle_key):
+    if st.toggle("Developer preview of SQL results", key=toggle_key):
         st.dataframe(pd.DataFrame(query["rows"], columns=query["columns"]),
                      hide_index=True, use_container_width=True)
         if query.get("truncated"):
@@ -113,7 +126,7 @@ def chat_view() -> None:
             st.markdown(message["content"])
             if message.get("charts"):
                 render_charts(message["charts"], key_prefix=f"msg{index}")
-            if message.get("queries"):
+            if st.session_state.get("developer_mode", False) and message.get("queries"):
                 show_queries(message["queries"], key_prefix=f"msg{index}")
 
     if prompt:
@@ -124,7 +137,7 @@ def chat_view() -> None:
         with st.chat_message("assistant"):
             answer, queries, charts = stream_reply(
                 prompt, chart_prefix=f"msg{len(st.session_state.messages)}")
-            if queries:
+            if st.session_state.get("developer_mode", False) and queries:
                 show_queries(queries, key_prefix=f"msg{len(st.session_state.messages)}")
         st.session_state.messages.append({
             "role": "assistant", "content": answer, "queries": queries, "charts": charts})
@@ -192,10 +205,14 @@ with st.sidebar:
         st.session_state.messages = []
         chat_agent.messages.clear()
         st.rerun()
-    view = st.radio("View", ["Chat", "SQL console"], label_visibility="collapsed")
+    st.toggle("Developer mode (SQL details)", key="developer_mode",
+              help="Hidden by default: the normal chat only shows relevant answers and readable charts.")
+    view_options = ["Chat", "SQL console"] if st.session_state.developer_mode else ["Chat"]
+    view = st.radio("View", view_options, label_visibility="collapsed")
     st.caption("Live PostgreSQL Ride and Stops tables · read-only analysis")
-    with st.expander("Database schema"):
-        st.code(get_schema(), language="text")
+    if st.session_state.developer_mode:
+        with st.expander("Database schema"):
+            st.code(get_schema(), language="text")
 
 if view == "Chat":
     chat_view()

@@ -14,6 +14,7 @@ import streamlit.components.v1 as components
 import altair as alt
 import pandas as pd
 import streamlit as st
+from table_presenter import curate_table, _private, _technical
 
 BLUE = [37, 125, 224, 195]
 ORANGE = [242, 114, 48, 230]
@@ -102,8 +103,8 @@ def _generic_map(df: pd.DataFrame, spec: dict) -> None:
     lon = _col(df, spec.get("y", "")) or next(
         (c for c in df.columns if str(c).lower() in LON_HINTS), None)
     if not lat or not lon:
-        st.warning("A map needs latitude and longitude columns. Showing a table instead.")
-        st.dataframe(df, hide_index=True, use_container_width=True)
+        st.warning("This map does not have location columns. Showing a short summary instead.")
+        _present_curated_table(df, spec)
         return
 
     points = df.copy()
@@ -130,14 +131,15 @@ def _generic_map(df: pd.DataFrame, spec: dict) -> None:
         latitude, longitude = float(r[lat]), float(r[lon])
         radius = 3.5 + 3 * (float(weights.loc[index]) / max_weight) ** 0.5
         descriptions = [f"<b>{escape(str(k))}</b>: {escape(str(v))}"
-                        for k, v in r.items() if not str(k).startswith("_")]
+                        for k, v in r.items() if not str(k).startswith("_")
+                        and not _private(str(k)) and not _technical(str(k))][:5]
         folium.CircleMarker(
             [latitude, longitude], radius=radius,
             color="#ffffff", weight=1.5,
             fill=True, fill_color="#257de0", fill_opacity=0.88,
             tooltip=folium.Tooltip(" · ".join(
                 f"{escape(str(k))}: {escape(str(v))}" for k, v in r.items()
-                if k not in (lat, lon))[:500]),
+                if not _private(str(k)) and not _technical(str(k)))[:500]),
             popup=folium.Popup("<div style='min-width:180px'>" +
                                "<br>".join(descriptions) + "</div>", max_width=320),
         ).add_to(street_map)
@@ -342,10 +344,10 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
     is_shuttle = report.get("type") == "shuttle_plan"
 
     cols = st.columns(4)
-    cols[0].metric("Ride records with coordinates", f"{summary['total_rides']:,}")
-    cols[1].metric("Mapped clusters", f"{summary['number_of_clusters']:,}")
-    cols[2].metric("Between clusters", f"{summary['intercluster_rides']:,}")
-    cols[3].metric("Period", f"{summary.get('first_date') or '?'} – {summary.get('last_date') or '?'}")
+    cols[0].metric("Journeys analyzed", f"{summary['total_rides']:,}")
+    cols[1].metric("Travel areas", f"{summary['number_of_clusters']:,}")
+    cols[2].metric("Journeys between areas", f"{summary['intercluster_rides']:,}")
+    cols[3].metric("Dates analyzed", f"{summary.get('first_date') or '?'} – {summary.get('last_date') or '?'}")
     st.caption(f"Maximum cluster diameter: {radius_m} m · "
                f"Within-cluster rides: {summary['within_cluster_rides']:,} · "
                "Map clusters and counts refer to the displayed top journeys")
@@ -359,8 +361,8 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
         "Focus on journey",
         options=list(route_by_rank),
         format_func=lambda rank: (
-            f"#{rank} {route_by_rank[rank]['origin_cluster']} → "
-            f"{route_by_rank[rank]['destination_cluster']} · " +
+            f"#{rank} {route_by_rank[rank]['pickup_stop_name']} → "
+            f"{route_by_rank[rank]['dropoff_stop_name']} · " +
             (f"{route_by_rank[rank]['average_weekday_peak_riders_per_hour']:.1f} peak riders/h"
              if is_shuttle else f"{route_by_rank[rank]['rides']:,} rides")
         ),
@@ -439,8 +441,8 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
             weight=3 if focused else 1.6,
             opacity=0.95 if focused else 0.5,
             tooltip=(f"#{route['rank']} "
-                     f"{escape(str(route['origin_cluster']))} → "
-                     f"{escape(str(route['destination_cluster']))} · "
+                     f"{escape(str(route['pickup_stop_name']))} → "
+                     f"{escape(str(route['dropoff_stop_name']))} · "
                      f"{route['rides']:,} passengers"),
         ).add_to(street_map)
         if not focused:
@@ -471,7 +473,7 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                 '<div style="font:600 12px Arial;white-space:nowrap;'
                 'color:#253143;text-shadow:0 1px 3px white;'
                 'transform:translate(-35%,-29px)">'
-                f'{caption} · {escape(str(chosen[f"{side}_cluster"]))}</div>'
+                f'{caption} · {escape(str(chosen[f"{side}_name"]))[:44]}</div>'
             )),
         ).add_to(street_map)
 
@@ -492,7 +494,7 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
             "focused": r["rank"] == selected_rank} for r in displayed],
         markers=[{"latitude": float(chosen[f"{side}_latitude"]),
                   "longitude": float(chosen[f"{side}_longitude"]),
-                  "label": f"{caption}: {chosen[f'{side}_cluster']}", "color": color}
+                  "label": f"{caption}: {chosen[f'{side}_name'][:30]}", "color": color}
                  for side, caption, color in [
                      ("origin", "START", "#257de0"),
                      ("destination", "END", "#f47230"),
@@ -502,8 +504,8 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                "Teal curve = selected journey. Curves connect cluster centers; "
                "they are not physical bus routes or road paths.")
     st.markdown(
-        f"**#{chosen['rank']} {chosen['origin_cluster']} → "
-        f"{chosen['destination_cluster']} · {chosen['rides']:,} ride records**"
+        f"**#{chosen['rank']} {chosen['pickup_stop_name']} → "
+        f"{chosen['dropoff_stop_name']} · {chosen['rides']:,} ride records**"
     )
     if is_shuttle:
         st.info(
@@ -519,27 +521,37 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                    f"dropoff: {chosen['dropoff_stop_name']} · "
                    "Nearest named stops are suggestions, not verified boarding positions")
 
-    table = pd.DataFrame([{
-        "Rank": r["rank"], "From": r["origin_cluster"],
-        "To": r["destination_cluster"], "Passenger rides": r["rides"],
-        "Share of all rides (%)": r["share_of_all_rides_percent"],
-        "Peak-hour rides (Sun–Thu)": r["weekday_rides_in_peak_hour"],
-        "Nearby pickup stop": r["pickup_stop_name"],
-        "Nearby dropoff stop": r["dropoff_stop_name"],
-        **({"Peak hour": r["peak_window"],
-            "Avg riders in peak h": r["average_weekday_peak_riders_per_hour"],
-            "Departures / h (example)": r["suggested_departures_per_peak_hour"]}
-           if is_shuttle else {}),
-    } for r in routes])
-    with st.expander("Shuttle planning candidates (table)" if is_shuttle else "Top passenger journeys (table)", expanded=False):
-        st.dataframe(table, hide_index=True, use_container_width=True)
-    with st.expander("Clusters in top journeys · partial boarding/alighting counts", expanded=False):
-        clusters_df = pd.DataFrame([{
-            "Cluster": c["id"], "Stop IDs": ", ".join(map(str, c["stop_ids"])),
-            "Stop names": ", ".join(c["stop_names"]),
-            "Boardings": c["boardings"], "Alightings": c["alightings"],
-        } for c in clusters]).sort_values("Boardings", ascending=False)
-        st.dataframe(clusters_df, hide_index=True, use_container_width=True)
+    # Focused end-user presentation: real named stops, actual demand, and only
+    # what matters to the question. Cluster IDs, GPS, and all-stop data are NOT
+    # exposed in the passenger-facing table.
+    display_count = max(1, min(10, int(spec.get("display_rows", 3)), len(routes)))
+    if display_count > 1:
+        if is_shuttle:
+            items = [{
+                "Boarding stop (nearby)": r["pickup_stop_name"],
+                "Destination stop (nearby)": r["dropoff_stop_name"],
+                "Busiest hour": r["peak_window"],
+                "Avg. riders at peak": round(float(r["average_weekday_peak_riders_per_hour"]), 1),
+                "Departures/hour (estimate)": r["suggested_departures_per_peak_hour"],
+            } for r in routes[:display_count]]
+            st.markdown(f"**Top {display_count} shuttle candidates**")
+        else:
+            items = [{
+                "Boarding area (nearby stop)": r["pickup_stop_name"],
+                "Destination area (nearby stop)": r["dropoff_stop_name"],
+                "Recorded rides": r["rides"],
+            } for r in routes[:display_count]]
+            st.markdown(f"**Top {display_count} passenger journeys**")
+        st.dataframe(pd.DataFrame(items), hide_index=True, use_container_width=True)
+    if st.session_state.get("developer_mode", False):
+        with st.expander("Technical cluster details · developer only", expanded=False):
+            st.dataframe(pd.DataFrame([{
+                "Cluster": c["id"],
+                "Stop IDs": ", ".join(map(str, c["stop_ids"])),
+                "Stop names": ", ".join(c["stop_names"]),
+                "Boardings": c["boardings"],
+                "Alightings": c["alightings"],
+            } for c in clusters]), hide_index=True, use_container_width=True)
 
     if int(radius_m) != int(original["radius_m"]):
         st.caption("The map and tables were recalculated for the selected cluster diameter. "
@@ -548,9 +560,27 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
 
 
 
+def _present_curated_table(df: pd.DataFrame, spec: dict) -> None:
+    # Even old chart specs stored in a Streamlit session must not display every
+    # technical column. All table rendering goes through the same safety limit.
+    if spec.get("chart_type") == "curated_table":
+        data = df.iloc[:10, :5]
+        visible_count = len(data)
+        available_count = spec.get("available_rows", visible_count)
+    else:
+        report = curate_table(df.columns.tolist(), list(df.itertuples(index=False, name=None)),
+                              row_limit=5)
+        data = pd.DataFrame(report["rows"], columns=report["columns"])
+        visible_count = len(data)
+        available_count = len(df)
+    st.dataframe(data, hide_index=True, use_container_width=True)
+    if available_count > visible_count:
+        st.caption(f"Showing {visible_count} relevant results, not every database row.")
+
+
 _RENDERERS = {
     "bar": _bar, "pie": _pie, "line": _line, "heatmap": _heatmap,
-    "table": lambda df, spec: st.dataframe(df, hide_index=True, use_container_width=True),
+    "table": _present_curated_table, "curated_table": _present_curated_table,
     "map": _generic_map,
 }
 
@@ -574,9 +604,18 @@ def render_chart(spec: dict, chart_key: str = "map") -> None:
         st.warning(f"Could not render this {chart_type} visualization: {err}")
         if chart_type == "od_map":
             data = spec.get("analysis", {})
-            st.dataframe(pd.DataFrame(data.get("routes", [])), hide_index=True)
+            rows = data.get("routes", [])[:3]
+            if rows:
+                st.dataframe(pd.DataFrame([{
+                    "Boarding area": r.get("pickup_stop_name", "Unknown"),
+                    "Destination": r.get("dropoff_stop_name", "Unknown"),
+                    "Recorded rides": r.get("rides", 0),
+                } for r in rows]), hide_index=True, use_container_width=True)
         else:
-            st.dataframe(_frame(spec), hide_index=True, use_container_width=True)
+            try:
+                _present_curated_table(_frame(spec), spec)
+            except (TypeError, ValueError):
+                st.info("Unable to display a safe summary table for this result.")
 
 
 def render_charts(specs: list[dict], key_prefix: str = "") -> None:

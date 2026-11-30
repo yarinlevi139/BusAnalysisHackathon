@@ -132,6 +132,30 @@ class GeographicBypassTest(unittest.TestCase):
         self.assertEqual(len(self.agent_module.QUERY_LOG), 1)
         self.assertIn('COUNT(*)', self.agent_module.QUERY_LOG[0]['sql'])
 
+    def test_agent_presents_only_selected_relevant_columns(self):
+        from unittest.mock import patch
+        fake_result = {
+            'sql': 'SELECT ...',
+            'columns': ['ride_id', 'pickup_stop_name', 'dropoff_stop_name',
+                        'ride_records', 'passengerId', 'routeId'],
+            'rows': [(1, 'A', 'B', 100, 12345, 3),
+                     (2, 'C', 'D', 80, 23456, 4)],
+            'error': None, 'truncated': False,
+        }
+        self.agent_module.CHART_LOG.clear()
+        with patch.object(self.agent_module, 'execute_query', return_value=fake_result):
+            result = self.agent_module.show_user_table(
+                sql='SELECT ...', title='Popular journeys',
+                select_columns='pickup_stop_name,dropoff_stop_name,ride_records,passengerId',
+                friendly_labels='pickup_stop_name:Boarding stop;dropoff_stop_name:Destination',
+                max_display_rows=5,
+            )
+        spec = self.agent_module.CHART_LOG[-1]
+        self.assertEqual(spec['chart_type'], 'curated_table')
+        self.assertEqual(spec['columns'], ['Boarding stop', 'Destination', 'Passenger rides'])
+        self.assertEqual(spec['rows'], [('A', 'B', 100), ('C', 'D', 80)])
+        self.assertNotIn('12345', result)
+
     def test_shuttle_bypasses_language_model(self):
         events = list(self.agent_module.ask_stream('Where should I order a 20-seat shuttle?'))
         text = ''.join(v for kind, v in events if kind == 'text')

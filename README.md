@@ -1,50 +1,52 @@
-# Bus Insights: Correct passenger journey ranking from real AWS RDS data
+# Bus Insights — focused, user-friendly tables
 
-This patch fixes the model's incorrect use of `MAX("Ride"."id")` / vehicle trip IDs to decide which journey was most used. **A passenger journey means a boarding GPS cluster → an alighting GPS cluster, counted with `COUNT(*)` over matching `Ride` records.**
+This version uses the existing **AWS RDS PostgreSQL** `"Ride"` and `"Stops"` tables. It **does not** import or modify your data. It builds on the fixed geographic origin→destination ranking, Strands Agents, Nova Lite and OpenStreetMap project.
 
 ## What changed
 
-- **agent.py:** For recognized questions like *"Which trip was most taken?"*, *"Show top 10 popular journeys"*, *"Cluster stops within 250 meters"* and *"Where should I order a shuttle?"*, the app **routes directly to the verified geographic analysis function before involving the language model**. The model cannot substitute the highest record ID as a ranking. Non-geographic questions still use the Strands AI agent.
-- **journey_intents.py (NEW, required):** Classifies these requests, parses explicit top-N, radius, dates and shuttle seats, and formats the answer from computed counts. It is not an AI-generated estimate.
-- **geo_insights.py:** Counts actual ride records from `Ride` by geographic bin for **both** the boarding coordinate (`bordingPointLat`, `bordingPointLon`) and destination coordinate (`destinationLat`, `destinationLon`). Validates text coordinates, falls back to `Stops` coordinates for invalid/missing ride data. Real named stops in each geographic cell are grouped for map labels; **IDs are only for naming stops, never ranking journeys**.
-- **app.py:** The SQL console's default query now groups GPS coordinates (approximately 250 m), instead of grouping the departure/destination stop IDs. The chat continues to show an OpenStreetMap journey map automatically.
-- **charts.py:** Uses Folium + free OpenStreetMap (no map API key); unchanged relative to the existing-RDS version.
-- **db.py:** Uses your existing `.env` and read-only PostgreSQL RDS connection. No data is written, imported, or created.
+- **New `table_presenter.py`**: Limits each end-user table to **5 relevant columns and 5 rows by default** (hard cap: 5 columns, 10 rows), changes technical field names to understandable headings, and excludes known personal identifiers.
+- **Agent `show_user_table` tool**: The LLM chooses the SQL aggregate, the fields that answer the user's question, friendly column headings, and the number of useful results. The application validates its choices and limits the display. If the model chooses a missing column, safe, user-friendly fallbacks are chosen.
+- **Updated agent prompt**: Explicitly asks the LLM to act as a nontechnical end user and show the smallest useful answer with a brief explanation; not to dump raw database rows, trip IDs or coordinates for ordinary questions.
+- **Existing `visualize(table)`**: Now uses the same curated presentation logic, even if the model uses the old table visualization tool.
+- **Geographic OD questions**: A request for *the most popular journey* shows **one named origin, named destination and passenger count**. Asking for top 5 shows up to five named journeys; maps remain available. Complex shuttle data is shown in a few meaningful fields rather than technical IDs.
+- **Streamlit UI**: Raw SQL and database schema are hidden in the normal chat. A **Developer mode (SQL details)** toggle exposes technical inspection features, including the SQL console. The chat does not display raw query tables by default.
+
+### Example (illustrative only)
+
+When asked **"What are the busiest boarding-to-destination journeys?"**, the user sees a clear result like:
+
+| Boarding area | Destination | Passenger rides |
+|---|---|---:|
+| Tel Aviv Central | Ramat Gan | 1,250 |
+| Rothschild | Petah Tikva | 850 |
+
+No `Ride.id`, `tripId`, database column codes or raw latitude/longitude clutter the answer. These numbers are **examples, not results from your private database**.
+
+The regular developer SQL console intentionally remains available only when developer mode is selected. **Developer mode is a presentation toggle, not access control.** For a shared or public deployment, enforce PostgreSQL privileges and application authentication, and restrict raw SQL tools as appropriate.
 
 ## Install
 
-Copy the project files into your Streamlit project, **including the new `journey_intents.py` file**. Preserve your existing `.env` configuration; don't replace it with `.env.example`.
+1. Back up the current project and extract the ZIP into the project folder. Include **`table_presenter.py`** and **`journey_intents.py`**.
+2. Keep your existing `.env` with PostgreSQL credentials — **do not overwrite it**.
+3. Keep the required VPN connected if your RDS is private.
+4. Run:
 
 ```bash
 python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Make sure your VPN is connected if RDS is private. **Do not run `generate_data.py`** for your real RDS database. The project uses existing `Ride` and `Stops` tables as-is.
+### Suggested queries
 
-## Questions to try
+- `Which journey was most taken?` — one concise result and the map.
+- `Show the top 5 journeys` — up to five readable rows.
+- `Which stops have the most boardings?` — aggregate counts with user-friendly stop names.
+- `Where should I order a 20-seat shuttle?` — pickup/dropoff locations, peak demand and illustrative frequency.
 
-- `Which trip was most taken? Show it on the map.`
-- `Show the top 10 boarding-to-destination journeys within 250 meters.`
-- `Find 5 most popular trips from 2026-11-01 to 2026-11-30.`
-- `Where should I order a 20-seat shuttle? Show peak-hour demand.`
-
-Each geographical answer provides the **origin and destination names (approximate), GPS center coordinates, counted Ride records, and an interactive map**. Click **Show SQL** in the chat to inspect the actual aggregation (the SQL executor uses bound parameters).
-
-## Method and limitations
-
-- **No trip ID, record ID, route ID, or stop ID** is used as the OD key. The key is geographic origin cell + destination cell, determined independently from all four GPS coordinates.
-- 250 m (configurable) is a **conservative maximum diagonal for each geographic grid cell**, not DBSCAN. Stops on opposite sides of a grid boundary can end up in separate clusters even if nearby. This avoids giant chain-linked clusters. Actual catalog stops inside each cell are listed together.
-- The leading pair is ranked by the number of `Ride` records with valid geographic locations, **not the number of unique people**. Some records may represent unusual activity; check your `Ride` business rules before dispatching vehicles.
-- Locations for boarding/alighting come from `Ride` where present; `Stops` is a fallback and provides nearby stop names. Stops shown as names are geographic matches, **not verified actual boarding locations for every ride**.
-- No journey distance along roads or existing service load/crowding is known. Map lines are visual connections, not road routes. The shuttle tool provides a demand-only screening, not confirmed vehicle orders.
-- The SQL may scan many `Ride` records and can exceed your statement timeout on a very large RDS table; specify a narrower date range, or ask your DBA to create optimized read-only views/indexes for repeated analysis.
-
-## Offline tests
+## Verification
 
 ```bash
-python tests/test_od_routing.py
-python tests/test_geo_sql.py
+python -m unittest discover -s tests -v
 ```
 
-The tests mock PostgreSQL and Bedrock; they check that the key user question **does not invoke the language model**, that a map specification is emitted, that the SQL counts geographic OD groups, and that shuttle routing remains intact. These tests **do not** verify connectivity, counts, or map tiles against your private AWS RDS environment.
+Offline regression tests cover end-user column selection, privacy-field suppression, top-N display behavior and the existing geographic routing. **Live RDS access, AWS Bedrock tool selection and Streamlit browser display were not tested in this environment.**

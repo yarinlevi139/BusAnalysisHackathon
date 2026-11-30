@@ -20,6 +20,7 @@ class GeographicRequest:
     date_from: str = ""
     date_to: str = ""
     include_local: bool = False
+    display_n: int = 3  # amount of detail actually requested, not query retrieval size
 
 
 _JOURNEY_RANK = re.compile(
@@ -73,11 +74,14 @@ def classify_geographic_request(question: str) -> GeographicRequest | None:
     radius = max(50, min(3000, radius))
 
     n = 8 if shuttle else 10
+    display_n = 3
     m = re.search(r"\btop\s*(\d{1,2})\b|\b(\d{1,2})\s+(?:most\s+)?(?:popular|used|taken|busiest|top)\b", q, re.I)
     if m:
         n = min(30, max(1, int(m.group(1) or m.group(2))))
+        display_n = min(10, n)
     elif re.search(r"\b(?:the|single)\s+(?:most\s+)?(?:popular|used|taken|busiest)\b|\bwhich\s+(?:trip|journey|route)\b", q, re.I):
-        n = 10  # still show the winner plus alternatives on map
+        n = 10  # still show alternatives on the map, but just the winner in the text
+        display_n = 1
 
     capacity = 20
     cap = re.search(r"\b(\d{1,3})\s*[- ]?(?:seat|passenger)\b", q, re.I)
@@ -101,46 +105,57 @@ def classify_geographic_request(question: str) -> GeographicRequest | None:
     return GeographicRequest(mode="shuttles" if shuttle else "journeys",
                              radius_m=radius, top_n=n, capacity=capacity,
                              date_from=date_from, date_to=date_to,
-                             include_local=include_local)
+                             include_local=include_local, display_n=display_n)
 
 
-def format_cluster_answer(report: dict, shuttle: bool = False) -> str:
-    """Text is grounded exclusively in the calculated report, never AI guesses."""
+def format_cluster_answer(report: dict, shuttle: bool = False, display_n: int = 3) -> str:
+    """Human-focused summary: named locations and actionable counts, not raw IDs."""
     routes = report.get("routes", [])
     radius = report["radius_m"]
     summary = report["summary"]
     if not routes:
-        return (f"No origin → destination cluster pairs matched within {radius} m cells. "
-                "Try another date range or include within-cluster journeys.")
+        return (f"No origin → destination pairs matched at a {radius} m cluster size. "
+                "Try another date range or include same-cluster journeys.")
 
-    if shuttle:
-        lines = [f"**Shuttle demand screening** · geographic clusters (maximum cell diameter {radius} m).",
-                 "These are actual *Ride* record counts; departures are illustrative and do not account for existing service capacity.", ""]
-    else:
-        lines = [f"**The most-taken passenger journey is the #1 origin cluster → destination cluster pair**, "
-                 f"ranked by `COUNT(*)` of rides—not by `Ride.id` or a GTFS trip ID.", ""]
-
-    lines.extend(["| Rank | Boarding area → Alighting area | Ride records |",
-                  "|---:|---|---:|"])
-    for r in routes[:10]:
-        o = str(r.get("origin_name") or r.get("origin_cluster") or "Unknown").replace("|", "/")
-        d = str(r.get("destination_name") or r.get("destination_cluster") or "Unknown").replace("|", "/")
-        lines.append(f"| {r['rank']} | {o} → {d} | {int(r['rides']):,} |")
     first = routes[0]
-    lines.extend(["",
-        f"**Top journey:** {first['origin_name']} → {first['destination_name']} "
-        f"(**{int(first['rides']):,} ride records**; {first['share_of_all_rides_percent']}% of valid located rides).",
-        f"Boarding center: `{float(first['origin_latitude']):.5f}, {float(first['origin_longitude']):.5f}` · "
-        f"Alighting center: `{float(first['destination_latitude']):.5f}, {float(first['destination_longitude']):.5f}`.",
-        f"Valid located Ride records: **{int(summary['total_rides']):,}**. "
-        f"Radius: **{radius} m**. Dates: **{summary.get('first_date')}–{summary.get('last_date')}**.",
-    ])
+    source = str(first.get('pickup_stop_name') or first.get('origin_name') or 'Unknown boarding area')
+    target = str(first.get('dropoff_stop_name') or first.get('destination_name') or 'Unknown destination')
+    rides = int(first['rides'])
     if shuttle:
-        lines.append(f"The busiest candidate's peak period is **{first['peak_window']}** "
-                     f"with an estimated **{first['average_weekday_peak_riders_per_hour']:.1f} "
-                     f"rides per workday in that hour**; this suggests roughly "
-                     f"**{first['suggested_departures_per_peak_hour']} departures/hour** "
-                     f"at the assumed {first['shuttle_capacity']}-seat capacity, *before checking existing service*.")
-    lines.append("The map below connects cluster centers (not actual road routes). "
-                 "Nearby named stops are approximate labels; counts are ride records, not unique people.")
-    return "\n".join(lines)
+        lines = [
+            "**Shuttle demand screening — best historical candidate**",
+            f"**Pickup:** {source}  →  **Drop-off:** {target}",
+            f"**{rides:,} ride records** along this corridor.",
+            f"**Busiest hour:** {first.get('peak_window', 'Unknown')}; "
+            f"approximately **{float(first.get('average_weekday_peak_riders_per_hour') or 0):,.1f} "
+            "riders per workday** in that hour.",
+            f"**Illustrative frequency:** {first.get('suggested_departures_per_peak_hour', '?')} "
+            f"departures/hour for a {first.get('shuttle_capacity', '?')}-seat shuttle.",
+            "These are demand-only estimates; existing bus capacity and operating costs were not measured.",
+        ]
+    else:
+        lines = [
+            "**Most popular boarding → destination journey**",
+            f"**From:** {source}",
+            f"**To:** {target}",
+            f"**{rides:,} ride records** ({first.get('share_of_all_rides_percent', '?')}% "
+            "of rides with valid locations).",
+        ]
+    requested = min(10, max(1, int(display_n)), len(routes))
+    if requested > 1:
+        lines.extend(['', f"**Top {requested} journeys**", '',
+                      '| Boarding area | Destination area | Rides |',
+                      '|---|---|---:|'])
+        for r in routes[:requested]:
+            origin = str(r.get('pickup_stop_name') or r.get('origin_name') or 'Unknown').replace('|', '/')
+            destination = str(r.get('dropoff_stop_name') or r.get('destination_name') or 'Unknown').replace('|', '/')
+            lines.append(f"| {origin} | {destination} | {int(r['rides']):,} |")
+    lines.extend([
+        '',
+        f"Based on **{int(summary['total_rides']):,}** rides with valid coordinates; "
+        f"cluster size **{radius} m**; "
+        f"period **{summary.get('first_date') or 'unknown'}–{summary.get('last_date') or 'unknown'}**.",
+        "The map links geographic cluster centers, not actual road paths. "
+        "Nearby stop names are approximations; records are not unique passengers.",
+    ])
+    return "\n\n".join(lines)

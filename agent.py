@@ -19,6 +19,7 @@ from strands import Agent, tool
 from strands.models import BedrockModel
 from strands.models.bedrock import CacheConfig
 from journey_intents import classify_geographic_request, format_cluster_answer
+from table_presenter import curate_table
 from geo_insights import (
     analyze_cluster_trips as calculate_cluster_routes,
     recommend_shuttle_routes as calculate_shuttle_plan,
@@ -64,7 +65,21 @@ Use only SELECT with PostgreSQL syntax for SQL tools. Prefer aggregate counts, a
 passenger names, account IDs, or other personal information. Never expose passenger-level records.
 For an ordinary greeting do not call tools. When data is required always call a tool, never invent counts.
 For charts use visualize. Map charts render with free OpenStreetMap tiles, no API key.
-If a query fails, fix it based on the reported error. Be concise, distinguish estimates from facts.
+When producing USER-FACING answers, think like a nontechnical passenger or operations planner.
+FIRST interpret the user's intent: which location, quantity, time period, comparison or action
+would they want to see? Select only the 2-5 fields that answer that question; never dump the
+complete SQL result or a database table. Rename SQL aggregates in meaningful English,
+e.g. "Boarding area", "Alighting area", "Passenger rides", "Peak hour".
+For every request where a TABLE makes the answer easier, call show_user_table with a
+read-only aggregated SQL query, select_columns (comma-separated exact SQL result columns),
+and friendly_labels (semicolon-separated column:Readable label). Show at most 5 rows normally;
+use more only when the user explicitly asks for top N (max 10 shown). Select only aggregated,
+non-identifying data. Explain the single most important finding in plain language.
+Do not call visualize(chart_type='table') unless necessary; if you do, its table also auto-curates.
+Do not show raw IDs, technical cluster keys, raw GPS coordinates, or personal fields unless
+location coordinates were specifically requested (personal identifiers are never displayed).
+Never render SELECT * as an end-user table. If a query fails, fix it based on the reported error.
+Be concise, distinguish estimates from facts.
 """
 
 
@@ -134,9 +149,9 @@ def run_sql(query: str) -> str:
 CHART_LOG: list[dict] = []
 
 
-def _log_geo_report(report: dict, title: str) -> None:
+def _log_geo_report(report: dict, title: str, display_rows: int = 3) -> None:
     """Shared audit trail for model-tool and deterministic-chat geographic queries."""
-    CHART_LOG.append({"chart_type": "od_map", "title": title, "analysis": report})
+    CHART_LOG.append({"chart_type": "od_map", "title": title, "analysis": report, "display_rows": display_rows})
     QUERY_LOG.append({
         "sql": report["source_sql"], "params": report["source_params"],
         "columns": ["origin_cluster", "destination_cluster", "ride_records", "busiest_hour"],
@@ -148,8 +163,50 @@ def _log_geo_report(report: dict, title: str) -> None:
 
 
 @tool
+def show_user_table(
+    sql: str,
+    title: str,
+    select_columns: str = "",
+    friendly_labels: str = "",
+    max_display_rows: int = 5,
+) -> str:
+    """Show a concise, readable table that answers the user's actual question.
+
+    Choose the columns as if you were the end user: only the meaningful
+    dimensions and metrics, not every database column. Use aggregated SQL.
+    Raw SQL stays available only in developer mode.
+
+    Args:
+        sql: One read-only SELECT returning aggregated, non-identifying data.
+        title: User-friendly title describing the specific question answered.
+        select_columns: Comma-separated exact SQL result column names, best 2-5.
+        friendly_labels: Semicolon-separated mapping column:Friendly heading (optional).
+        max_display_rows: Number of useful rows to show, 1-10. Default 5.
+    """
+    result = execute_query(sql, max_rows=MAX_ROWS)
+    QUERY_LOG.append(result)
+    if result["error"]:
+        return f"SQL error: {result['error']}. Correct the query and try again."
+    if not result["rows"]:
+        return "No matching data was found. Tell the user the result is empty."
+    try:
+        table = curate_table(
+            result["columns"], result["rows"], selected=select_columns,
+            labels=friendly_labels, row_limit=max_display_rows,
+        )
+    except (TypeError, ValueError) as err:
+        return f"Cannot display this table: {err}"
+    table["title"] = title.strip() or "Relevant results"
+    CHART_LOG.append(table)
+    return (f"Focused table displayed in the app with columns {table['columns']} "
+            f"and {len(table['rows'])} rows. Summarize its key result in plain language; "
+            "do not reproduce a raw SQL table in the chat text.")
+
+
+@tool
 def visualize(chart_type: str, sql: str, title: str = "",
-              x: str = "", y: str = "", color: str = "") -> str:
+              x: str = "", y: str = "", color: str = "",
+              select_columns: str = "", friendly_labels: str = "") -> str:
     """Render a chart in the app from a SQL query. Also describe the takeaway in your written answer.
 
     Args:
@@ -159,6 +216,8 @@ def visualize(chart_type: str, sql: str, title: str = "",
         x: result column for the x-axis / category / pie label (the latitude column for a map). Omit for a table.
         y: result column for the y-axis / numeric value (the longitude column for a map). Omit for a table.
         color: optional result column for the series / heatmap intensity / map weight.
+        select_columns: For table charts, comma-separated exact result column names (2-5).
+        friendly_labels: For tables, semicolon-separated column:Friendly heading mappings.
     """
     chart_type = chart_type.strip().lower()
     x, y, color = x.strip(), y.strip(), color.strip()
@@ -175,6 +234,17 @@ def visualize(chart_type: str, sql: str, title: str = "",
     if missing:
         return (f"Columns {missing} are not in the query result {result['columns']}. "
                 "Use the exact column names from your SELECT.")
+    if chart_type == "table":
+        try:
+            table = curate_table(result["columns"], result["rows"],
+                                 selected=select_columns, labels=friendly_labels,
+                                 row_limit=5)
+        except (ValueError, TypeError) as err:
+            return f"Cannot create a readable table: {err}"
+        table["title"] = title.strip() or "Relevant results"
+        CHART_LOG.append(table)
+        return ("A focused table is visible to the user. Summarize the most useful "
+                "result without dumping technical fields.")
     CHART_LOG.append({
         "chart_type": chart_type, "title": title.strip(),
         "x": x, "y": y, "color": color, "sql": sql,
@@ -310,7 +380,7 @@ def build_system_prompt() -> str:
 # caches the (static) system prompt + schema and the tool definitions so they are not re-billed every turn.
 model = BedrockModel(model_id=MODEL_ID, region_name=REGION,
                      cache_config=CacheConfig(strategy="auto", tools_ttl=True))
-agent = Agent(model=model, tools=[get_schema, run_sql, visualize, analyze_cluster_trips, recommend_shuttle_routes],
+agent = Agent(model=model, tools=[get_schema, run_sql, show_user_table, visualize, analyze_cluster_trips, recommend_shuttle_routes],
               system_prompt=build_system_prompt(), callback_handler=_forward_events)
 
 
@@ -475,8 +545,9 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
                     date_from=request.date_from, date_to=request.date_to,
                 )
                 title = "Most popular origin → destination passenger journeys"
-            _log_geo_report(report, title)
-            yield ("text", format_cluster_answer(report, shuttle=request.mode == "shuttles"))
+            _log_geo_report(report, title, display_rows=request.display_n)
+            yield ("text", format_cluster_answer(report, shuttle=request.mode == "shuttles",
+                                                  display_n=request.display_n))
         except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
             yield ("text", f"Geographic journey analysis failed: {err}. "
                            "No journey ranking has been calculated.")
