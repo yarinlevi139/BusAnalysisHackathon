@@ -19,13 +19,22 @@ from strands.models import BedrockModel
 from strands.models.bedrock import CacheConfig
 
 DB_PATH = Path(__file__).parent / "data" / "bus.db"
-MODEL_ID = "us.amazon.nova-lite-v1:0"
+# Claude handles Hebrew far better than Nova, which matters for a Hebrew-speaking client.
+# This is the Claude 3.5 Haiku US inference profile on Bedrock. CONFIRM this ID exists and that model
+# access is enabled for your account/region in the Bedrock console (Model access). For even stronger
+# Hebrew at higher cost, swap to a Sonnet profile, e.g. "us.anthropic.claude-3-5-sonnet-20241022-v2:0".
+MODEL_ID = "us.anthropic.claude-3-5-haiku-20241022-v1:0"
 REGION = "us-east-1"
 MAX_ROWS = 100
 MAX_CHART_ROWS = 5000  # chart data is rendered, not sent to the model, so it can hold more rows
 CHART_TYPES = ("table", "bar", "pie", "line", "heatmap", "map")
 
 SYSTEM_PROMPT = """You are Bus Insights, a friendly assistant for a city bus fare-tap dataset (all data is fabricated).
+
+LANGUAGE: Always answer in Hebrew (עברית) by default - the user is a native Hebrew speaker. Write natural,
+fluent, modern Hebrew, not a word-for-word translation. Only reply in another language if the user clearly
+writes to you in that language. Keep SQL keywords, table/column names, and numbers as-is; write every chart
+title and every explanation in Hebrew.
 
 Talk with the user naturally, like a helpful colleague in a chat.
 - For greetings, small talk, thanks, or questions about what you can do, just reply conversationally. Do not call tools.
@@ -194,7 +203,7 @@ def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
              for d in placement.uncovered_demand_ids]
     if rows:
         CHART_LOG.append({
-            "chart_type": "map", "title": "Recommended shuttle hubs and uncovered demand",
+            "chart_type": "map", "title": "מוקדי הסעה מומלצים וביקוש ללא מענה",
             "x": "latitude", "y": "longitude", "color": "weight", "sql": "",
             "columns": ["label", "role", "latitude", "longitude", "weight"],
             "rows": rows, "truncated": False,
@@ -309,14 +318,14 @@ class _TagFilter:
 def check_setup() -> str | None:
     """Return a message describing what is missing, or None if the chatbot can run."""
     if not DB_PATH.exists():
-        return f"Database not found at {DB_PATH}. Run `python generate_data.py` first."
+        return f"מסד הנתונים לא נמצא בנתיב {DB_PATH}. הריצו תחילה `python generate_data.py`."
     if not os.environ.get("AWS_BEARER_TOKEN_BEDROCK") and boto3.Session().get_credentials() is None:
-        return ("No Bedrock credentials found. Run `export AWS_BEARER_TOKEN_BEDROCK=\"<your key>\"` "
-                "in the same terminal, then start the app again.")
+        return ("לא נמצאו הרשאות ל-Bedrock. הריצו `export AWS_BEARER_TOKEN_BEDROCK=\"<המפתח שלכם>\"` "
+                "באותו חלון טרמינל, ואז הפעילו מחדש את האפליקציה.")
     return None
 
 
-FOLLOW_UP = "Using the query results above, state the final answer in plain English with the concrete numbers."
+FOLLOW_UP = "על סמך תוצאות השאילתות שלמעלה, נסחו את התשובה הסופית בעברית ברורה עם המספרים הקונקרטיים."
 
 
 def _stream_turn(prompt: str) -> Iterator[tuple[str, str]]:
@@ -385,7 +394,7 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
             has_text = has_text or (event[0] == "text" and bool(event[1].strip()))
             yield event
     if not has_text:
-        yield ("text", "The model returned no answer. Try asking the question again.")
+        yield ("text", "המודל לא החזיר תשובה. נסו לשאול את השאלה שוב.")
 
 
 def ask(question: str) -> tuple[str, list[dict], list[dict]]:

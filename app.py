@@ -1,4 +1,4 @@
-"""Streamlit UI for the bus insights chatbot.
+"""Streamlit UI for the bus insights chatbot (Hebrew, right-to-left).
 
 Run from this folder:
     streamlit run app.py
@@ -10,12 +10,17 @@ from agent import (CHART_LOG, MAX_ROWS, QUERY_LOG, agent as chat_agent, ask_stre
                    check_setup, execute_query, get_schema)
 from charts import render_charts
 
-st.set_page_config(page_title="Bus Insights", page_icon="🚌", layout="centered")
+st.set_page_config(page_title="תובנות אוטובוסים", page_icon="🚌", layout="centered")
 
+# Right-to-left layout for Hebrew. SQL, code blocks and data tables stay left-to-right.
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 2rem; padding-bottom: 6rem; max-width: 820px; }
+    .stApp, .block-container { direction: rtl; }
+    .block-container { padding-top: 2rem; padding-bottom: 6rem; max-width: 820px; text-align: right; }
+    section[data-testid="stSidebar"] { direction: rtl; text-align: right; }
+    [data-testid="stChatInput"] textarea { direction: rtl; text-align: right; }
+    code, pre, [data-testid="stDataFrame"], [data-testid="stTable"] { direction: ltr; text-align: left; }
     .welcome { text-align: center; margin-top: 8vh; margin-bottom: 2rem; }
     .welcome h1 { font-size: 2rem; font-weight: 600; }
     .welcome p { color: #8a8a8a; }
@@ -32,14 +37,19 @@ if setup_error:
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+CHAT_VIEW, SQL_VIEW = "צ'אט", "קונסולת SQL"
 SUGGESTIONS = [
-    "Which stop has the most boardings on weekday mornings?",
-    "How much do rainy days change ridership?",
-    "What share of fares are free transfers, by rider type?",
-    "What can you help me with?",
+    "באיזו תחנה יש הכי הרבה עליות בבקרים של ימי חול?",
+    "הצג בתרשים את מספר העליות לפי קו",
+    "כמה משפיעים ימי גשם על נפח הנוסעים?",
+    "איפה כדאי למקם מוקדי הסעה?",
 ]
-TOOL_LABELS = {"get_schema": "Looking at the database schema...", "run_sql": "Querying the database...",
-               "visualize": "Building a chart...", "optimize_shuttles": "Optimizing shuttle placement..."}
+TOOL_LABELS = {
+    "get_schema": "בודק את מבנה מסד הנתונים...",
+    "run_sql": "מריץ שאילתה על מסד הנתונים...",
+    "visualize": "בונה תרשים...",
+    "optimize_shuttles": "מחשב מיקום אופטימלי להסעות...",
+}
 
 
 def show_query_result(query: dict, toggle_key: str) -> None:
@@ -47,22 +57,22 @@ def show_query_result(query: dict, toggle_key: str) -> None:
         st.error(query["error"])
         return
     if not query["columns"]:
-        st.caption("No result set.")
+        st.caption("אין תוצאות.")
         return
-    if st.toggle("Show data", key=toggle_key):
+    if st.toggle("הצג נתונים", key=toggle_key):
         st.dataframe(pd.DataFrame(query["rows"], columns=query["columns"]), hide_index=True)
         if query["truncated"]:
-            st.caption(f"Showing the first {MAX_ROWS} rows.")
+            st.caption(f"מוצגות {MAX_ROWS} השורות הראשונות.")
         else:
-            st.caption(f"{len(query['rows'])} rows")
+            st.caption(f"{len(query['rows'])} שורות")
 
 
 def show_queries(queries: list[dict], key_prefix: str) -> None:
-    label = "Show SQL" if len(queries) == 1 else f"Show SQL ({len(queries)} queries)"
+    label = "הצג SQL" if len(queries) == 1 else f"הצג SQL ({len(queries)} שאילתות)"
     with st.expander(label, expanded=False):
         for number, query in enumerate(queries, start=1):
             if len(queries) > 1:
-                st.caption(f"Query {number}")
+                st.caption(f"שאילתה {number}")
             st.code(query["sql"], language="sql")
             show_query_result(query, toggle_key=f"{key_prefix}-{number}")
 
@@ -71,17 +81,17 @@ def stream_reply(prompt: str) -> tuple[str, list[dict], list[dict]]:
     """Show the assistant's reply as it streams. Returns the text, the SQL it ran, and its charts."""
     status = st.empty()
     body = st.empty()
-    status.caption("Thinking...")
+    status.caption("חושב...")
     text = ""
     try:
         for kind, value in ask_stream(prompt):
             if kind == "tool":
-                status.caption(TOOL_LABELS.get(value, f"Using {value}..."))
+                status.caption(TOOL_LABELS.get(value, f"משתמש בכלי {value}..."))
             else:
                 text += value
                 body.markdown(text + " ▌")
     except Exception as err:
-        text += f"\n\nRequest failed: {type(err).__name__}: {err}"
+        text += f"\n\nהבקשה נכשלה: {type(err).__name__}: {err}"
     status.empty()
     body.markdown(text)
     charts = list(CHART_LOG)
@@ -92,12 +102,12 @@ def stream_reply(prompt: str) -> tuple[str, list[dict], list[dict]]:
 
 def chat_view() -> None:
     pending = st.session_state.pop("pending_prompt", None)
-    prompt = st.chat_input("Ask anything about the bus data") or pending
+    prompt = st.chat_input("שאלו כל דבר על נתוני האוטובוסים") or pending
 
     if not st.session_state.messages and not prompt:
         st.markdown(
-            '<div class="welcome"><h1>🚌 Bus Insights</h1>'
-            "<p>Ask me anything about the bus ridership data.</p></div>",
+            '<div class="welcome"><h1>🚌 תובנות אוטובוסים</h1>'
+            "<p>שאלו אותי כל דבר על נתוני הנסיעות באוטובוסים.</p></div>",
             unsafe_allow_html=True,
         )
         columns = st.columns(2)
@@ -128,37 +138,37 @@ def chat_view() -> None:
 
 
 def sql_view() -> None:
-    st.subheader("SQL console")
-    st.caption("Run read-only SQLite queries directly against the database.")
+    st.subheader("קונסולת SQL")
+    st.caption("הריצו שאילתות קריאה בלבד ישירות מול מסד הנתונים.")
     sql_text = st.text_area(
         "SQL",
         value="SELECT line_number, COUNT(*) AS boardings\nFROM boardings\nGROUP BY line_number\nORDER BY boardings DESC;",
         height=160,
     )
-    if st.button("Run query", type="primary"):
+    if st.button("הרץ שאילתה", type="primary"):
         result = execute_query(sql_text)
         if result["error"]:
             st.error(result["error"])
         elif not result["columns"]:
-            st.info("The query returned no result set.")
+            st.info("השאילתה לא החזירה תוצאות.")
         else:
             st.dataframe(pd.DataFrame(result["rows"], columns=result["columns"]), hide_index=True)
             if result["truncated"]:
-                st.caption(f"Showing the first {MAX_ROWS} rows.")
+                st.caption(f"מוצגות {MAX_ROWS} השורות הראשונות.")
 
 
 with st.sidebar:
-    st.header("🚌 Bus Insights")
-    if st.button("➕ New chat", width="stretch"):
+    st.header("🚌 תובנות אוטובוסים")
+    if st.button("➕ שיחה חדשה", width="stretch"):
         st.session_state.messages = []
         chat_agent.messages.clear()
         st.rerun()
-    view = st.radio("View", ["Chat", "SQL console"], label_visibility="collapsed")
-    st.caption("Fabricated data. Ask questions in plain language.")
-    with st.expander("Database schema"):
+    view = st.radio("תצוגה", [CHAT_VIEW, SQL_VIEW], label_visibility="collapsed")
+    st.caption("נתונים מדומים. שאלו בשפה חופשית.")
+    with st.expander("סכמת מסד הנתונים"):
         st.code(get_schema(), language="text")
 
-if view == "Chat":
+if view == CHAT_VIEW:
     chat_view()
 else:
     sql_view()

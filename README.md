@@ -22,6 +22,13 @@ export AWS_BEARER_TOKEN_BEDROCK="<your Bedrock API key>"   # same terminal as th
 streamlit run app.py
 ```
 
+## Language (Hebrew)
+
+The client is a native Hebrew speaker, so the app is **Hebrew with a right-to-left layout** and the agent answers in Hebrew by default (SQL, code, and data tables stay left-to-right). Two things make this work:
+
+- **Model** — `MODEL_ID` in [agent.py](agent.py) is a **Claude** model on Bedrock (`us.anthropic.claude-3-5-haiku-20241022-v1:0`), which is far more fluent in Hebrew than Nova. **Confirm the model ID and enable model access** for your account/region in the Bedrock console (*Model access*). For even stronger Hebrew at higher cost, switch to a Sonnet profile. If you revert to Nova, expect weaker Hebrew.
+- **Prompt** — the `LANGUAGE:` line at the top of `SYSTEM_PROMPT` in [agent.py](agent.py) tells the agent to answer in Hebrew. Edit that line to change the default language.
+
 The app opens at http://localhost:8501. Use the sidebar to switch between two views:
 
 - **Chat**: a ChatGPT-style conversation with the input pinned at the bottom. Replies stream in as they are written. The assistant chats normally and only queries the database when a question needs data; when a chart makes the answer clearer it draws one inline. Those answers have a **Show SQL** expander with the SQL it ran and a **Show data** toggle for the rows (capped at 100). **New chat** clears the conversation.

@@ -112,7 +112,7 @@ def _map(df: pd.DataFrame, spec: dict) -> None:
     lat = _col(spec, "x", df) or _guess(df, LAT_HINTS)
     lon = _col(spec, "y", df) or _guess(df, LON_HINTS)
     if not lat or not lon:
-        st.warning("This map needs latitude and longitude columns. Showing the rows as a table instead.")
+        st.warning("למפה דרושות עמודות קו רוחב וקו אורך. מוצגות השורות כטבלה במקום.")
         _table(df, spec)
         return
     data = df.copy()
@@ -120,7 +120,7 @@ def _map(df: pd.DataFrame, spec: dict) -> None:
     data[lon] = pd.to_numeric(data[lon], errors="coerce")
     data = data.dropna(subset=[lat, lon])
     if data.empty:
-        st.warning("No valid coordinates to map. Showing the rows as a table instead.")
+        st.warning("אין קואורדינטות תקינות למפה. מוצגות השורות כטבלה במקום.")
         _table(df, spec)
         return
     weight = _col(spec, "color", df)
@@ -147,7 +147,7 @@ def render_chart(spec: dict) -> None:
     """Render one chart spec, with its title. Falls back to a table on any rendering error."""
     df = _frame(spec)
     if df.empty:
-        st.caption("No data to chart.")
+        st.caption("אין נתונים להצגה בתרשים.")
         return
     if spec.get("title"):
         st.markdown(f"**{spec['title']}**")
@@ -155,10 +155,10 @@ def render_chart(spec: dict) -> None:
     try:
         renderer(df, spec)
     except Exception as err:  # a bad spec should never crash the chat
-        st.caption(f"Could not render this {spec['chart_type']} chart ({err}); showing the data instead.")
+        st.caption(f"לא ניתן להציג תרשים מסוג {spec['chart_type']} ({err}); מוצגים הנתונים במקום.")
         st.dataframe(df, hide_index=True, use_container_width=True)
     if spec.get("truncated"):
-        st.caption("Chart shows the first 5,000 rows.")
+        st.caption("התרשים מציג את 5,000 השורות הראשונות.")
 
 
 def render_charts(specs: list[dict], key_prefix: str = "") -> None:
