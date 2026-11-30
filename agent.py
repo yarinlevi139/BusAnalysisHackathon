@@ -49,7 +49,12 @@ so always describe the key takeaway in words too - never just say "see the chart
           x=the latitude column, y=the longitude column, color=an optional weight column.
 - table   when the raw rows themselves are the point.
 Write SQL that returns exactly the columns the chart needs, already aggregated, with clear names so x/y/color
-refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough."""
+refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough.
+
+For "where should we hire/place shuttles" or shuttle-routing questions, call optimize_shuttles - it runs an
+optimizer that recommends which hubs to hire and how to route the fleet, and draws a map. It currently uses
+placeholder demand (real GTFS data is not wired in yet), so always say the result illustrates the approach
+rather than being a final recommendation."""
 
 
 def _connect() -> sqlite3.Connection:
@@ -155,6 +160,68 @@ def visualize(chart_type: str, sql: str, title: str = "",
             "Now state the takeaway in words for the user.")
 
 
+@tool
+def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
+                      num_vehicles: int = 2, vehicle_capacity: int = 200) -> str:
+    """Recommend WHERE to hire shuttle pickup/dropoff hubs and HOW to route the shuttle fleet, so
+    soldiers are not left stuck on badly-served public transport. Runs two Google OR-Tools solvers as
+    a pipeline: placement (which hubs to hire to cover the most soldier-demand) then routing (shuttle
+    routes from a base, respecting vehicle capacity). A map of the recommendation is drawn in the app.
+
+    IMPORTANT: until the GTFS data is wired in, this runs on PLACEHOLDER demand. Tell the user the
+    result illustrates the method, not a real recommendation.
+
+    Args:
+        num_hubs: how many shuttle hubs to hire (the budget).
+        radius_km: how close a hub must be to a demand point to count as covering it.
+        num_vehicles: how many shuttles are available to route.
+        vehicle_capacity: how many soldiers one shuttle can carry per run.
+    """
+    from optimizer import plan_shuttles
+    from shuttle_adapter import PLACEHOLDER, load_candidate_hubs, load_demand
+
+    demand = load_demand()
+    candidates = load_candidate_hubs()
+    hub_by_id = {c.id: c for c in candidates}
+    demand_by_id = {d.id: d for d in demand}
+    plan = plan_shuttles(demand, candidates, num_hubs=num_hubs, radius_km=radius_km,
+                         num_vehicles=num_vehicles, vehicle_capacity=vehicle_capacity)
+    placement, routing = plan.placement, plan.routing
+
+    rows = [[hub_by_id[h].name or h, "hub", hub_by_id[h].lat, hub_by_id[h].lon, plan.hub_loads.get(h, 0)]
+            for h in placement.chosen_hub_ids]
+    rows += [[d, "uncovered demand", demand_by_id[d].lat, demand_by_id[d].lon, demand_by_id[d].weight]
+             for d in placement.uncovered_demand_ids]
+    if rows:
+        CHART_LOG.append({
+            "chart_type": "map", "title": "Recommended shuttle hubs and uncovered demand",
+            "x": "latitude", "y": "longitude", "color": "weight", "sql": "",
+            "columns": ["label", "role", "latitude", "longitude", "weight"],
+            "rows": rows, "truncated": False,
+        })
+
+    lines: list[str] = []
+    if PLACEHOLDER:
+        lines.append("PLACEHOLDER DATA (GTFS not yet integrated): present this as an illustration of "
+                     "the method, not a real recommendation.")
+    hubs = ", ".join(f"{hub_by_id[h].name or h} (~{plan.hub_loads.get(h, 0)} soldiers)"
+                     for h in placement.chosen_hub_ids) or "none"
+    lines.append(f"Placement [{placement.status}]: hire {len(placement.chosen_hub_ids)} hub(s): {hubs}.")
+    lines.append(f"Coverage: {placement.coverage_ratio * 100:.0f}% of soldier-demand "
+                 f"({placement.covered_weight:g} of {placement.total_weight:g}).")
+    if placement.uncovered_demand_ids:
+        lines.append(f"Still stranded: {', '.join(placement.uncovered_demand_ids)}.")
+    lines.append(f"Routing [{routing.status}]: {len(routing.routes)} route(s), "
+                 f"{routing.total_distance_km:.1f} km total from base '{plan.depot_id}'.")
+    for route in routing.routes:
+        lines.append(f"  shuttle {route.vehicle + 1}: base -> {' -> '.join(route.stop_ids)} "
+                     f"(load {route.load:g}, {route.distance_km:.1f} km)")
+    if routing.dropped_ids:
+        lines.append(f"Over capacity, not served: {', '.join(routing.dropped_ids)} "
+                     "(add vehicles or capacity).")
+    return "\n".join(lines)
+
+
 _event_queue: queue.Queue | None = None
 
 
@@ -189,7 +256,7 @@ def build_system_prompt() -> str:
 # caches the (static) system prompt + schema and the tool definitions so they are not re-billed every turn.
 model = BedrockModel(model_id=MODEL_ID, region_name=REGION,
                      cache_config=CacheConfig(strategy="auto", tools_ttl=True))
-agent = Agent(model=model, tools=[get_schema, run_sql, visualize],
+agent = Agent(model=model, tools=[get_schema, run_sql, visualize, optimize_shuttles],
               system_prompt=build_system_prompt(), callback_handler=_forward_events)
 
 

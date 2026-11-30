@@ -39,7 +39,7 @@ SUGGESTIONS = [
     "What can you help me with?",
 ]
 TOOL_LABELS = {"get_schema": "Looking at the database schema...", "run_sql": "Querying the database...",
-               "visualize": "Building a chart..."}
+               "visualize": "Building a chart...", "optimize_shuttles": "Optimizing shuttle placement..."}
 
 
 def show_query_result(query: dict, toggle_key: str) -> None:

@@ -16,7 +16,7 @@ A fabricated bus fare-tap dataset in SQLite, plus a Strands agent that answers q
 ## Run
 
 ```bash
-pip install strands-agents strands-agents-tools boto3 streamlit pandas
+pip install strands-agents strands-agents-tools boto3 streamlit pandas ortools
 python generate_data.py
 export AWS_BEARER_TOKEN_BEDROCK="<your Bedrock API key>"   # same terminal as the next step
 streamlit run app.py
@@ -38,3 +38,15 @@ The agent has a `visualize` tool: it passes a chart type, a SQL query, and which
 - [charts.py](charts.py) holds the rendering logic and uses a validated, colourblind-safe palette.
 
 The SQL connection is read-only. You can also open `data/bus.db` in any SQLite client. `agent.py` can still be imported on its own; it exposes `ask()` (returning the answer, the SQL queries and the charts), `ask_stream()` and `check_setup()`.
+
+## Shuttle optimization (Google OR-Tools)
+
+The agent's longer-term goal is to recommend **where to hire shuttles to pick up and drop off soldiers so they are not left stuck on badly-served public transport**. The `optimize_shuttles` tool runs two OR-Tools solvers as a pipeline and draws the result on a map:
+
+1. **Placement** — a Maximal Covering Location MIP (CP-SAT): pick the best *K* hubs to hire so the most soldier-demand is within reach.
+2. **Routing** — a capacitated Vehicle Routing Problem (OR-Tools routing): route the shuttle fleet from a base over the chosen hubs, respecting vehicle capacity.
+
+- [optimizer.py](optimizer.py) — the solvers. **Schema-agnostic**: pure typed inputs/outputs, so it does not change when the real data lands.
+- [shuttle_adapter.py](shuttle_adapter.py) — the seam between the data backend and the solvers. **Currently a scaffold returning placeholder demand** (search `TODO(GTFS)`). When the GTFS / Zuzu-backend schema is added, replace the `load_*` function bodies with real queries; nothing in `optimizer.py` changes.
+
+Until then, `optimize_shuttles` runs on placeholder data and says so — it demonstrates the method, not a real recommendation.
