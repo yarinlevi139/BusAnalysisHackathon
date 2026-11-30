@@ -81,13 +81,47 @@ def _line(df: pd.DataFrame, spec: dict) -> None:
 
 
 def _heatmap(df: pd.DataFrame, spec: dict) -> None:
-    x = _col(df, spec.get("x", ""), 0)
-    y = _col(df, spec.get("y", ""), 1)
-    weight = _col(df, spec.get("color", ""), 2)
-    chart = alt.Chart(df).mark_rect().encode(
-        x=alt.X(f"{x}:O"), y=alt.Y(f"{y}:O"),
-        color=alt.Color(f"{weight}:Q", scale=alt.Scale(scheme="blues")),
-        tooltip=list(df.columns),
+    x = _col(spec, "x", df, 0)
+    y = _col(spec, "y", df, 1)
+    value = _col(spec, "color", df, 2)
+    chart = (alt.Chart(df).mark_rect()
+             .encode(x=alt.X(f"{x}:O", title=x),
+                     y=alt.Y(f"{y}:O", title=y),
+                     color=alt.Color(f"{value}:Q", scale=alt.Scale(range=SEQUENTIAL), title=value),
+                     tooltip=list(df.columns)))
+    st.altair_chart(_style(chart), use_container_width=True)
+
+
+def _table(df: pd.DataFrame, spec: dict) -> None:
+    st.dataframe(df, hide_index=True, use_container_width=True)
+
+
+def _map(df: pd.DataFrame, spec: dict) -> None:
+    lat = _col(spec, "x", df) or _guess(df, LAT_HINTS)
+    lon = _col(spec, "y", df) or _guess(df, LON_HINTS)
+    if not lat or not lon:
+        st.warning("למפה דרושות עמודות קו רוחב וקו אורך. מוצגות השורות כטבלה במקום.")
+        _table(df, spec)
+        return
+    data = df.copy()
+    data[lat] = pd.to_numeric(data[lat], errors="coerce")
+    data[lon] = pd.to_numeric(data[lon], errors="coerce")
+    data = data.dropna(subset=[lat, lon])
+    if data.empty:
+        st.warning("אין קואורדינטות תקינות למפה. מוצגות השורות כטבלה במקום.")
+        _table(df, spec)
+        return
+    weight = _col(spec, "color", df)
+    if weight:
+        values = pd.to_numeric(data[weight], errors="coerce").fillna(0.0)
+        largest = values.max() or 1.0
+        data["_radius"] = 50 + 300 * (values / largest)
+    else:
+        data["_radius"] = 140
+    layer = pdk.Layer(
+        "ScatterplotLayer", data=data,
+        get_position=f"[{lon}, {lat}]", get_radius="_radius",
+        get_fill_color=[37, 125, 224, 160], pickable=True, radius_min_pixels=3,
     )
     st.altair_chart(chart, use_container_width=True)
 

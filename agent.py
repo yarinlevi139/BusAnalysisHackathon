@@ -8,6 +8,7 @@ Setup:
 """
 import os
 import json
+from pathlib import Path
 import queue
 import threading
 from collections.abc import Iterator
@@ -26,6 +27,12 @@ from geo_insights import (
 )
 
 MODEL_ID = "us.amazon.nova-lite-v1:0"
+DB_PATH = Path(__file__).parent / "data" / "bus.db"
+# Claude handles Hebrew far better than Nova, which matters for a Hebrew-speaking client.
+# This is the Claude 3.5 Haiku US inference profile on Bedrock. CONFIRM this ID exists and that model
+# access is enabled for your account/region in the Bedrock console (Model access). For even stronger
+# Hebrew at higher cost, swap to a Sonnet profile, e.g. "us.anthropic.claude-3-5-sonnet-20241022-v2:0".
+MODEL_ID = "us.anthropic.claude-3-5-haiku-20241022-v1:0"
 REGION = "us-east-1"
 MAX_ROWS = 100
 MAX_CHART_ROWS = 5000  # chart data is rendered, not sent to the model, so it can hold more rows
@@ -53,6 +60,40 @@ NEVER answer journey popularity with MAX("Ride"."id"), ORDER BY id DESC, or COUN
 Always calculate COUNT(*) grouped by geographical origin and destination CLUSTERS.
 Ranking is by Ride records, NOT unique passengers. Some records may be incomplete or have missing coordinates.
 A nearest named stop is an approximate location and must not be called a verified boarding point.
+
+LANGUAGE: Always answer in Hebrew (עברית) by default - the user is a native Hebrew speaker. Write natural,
+fluent, modern Hebrew, not a word-for-word translation. Only reply in another language if the user clearly
+writes to you in that language. Keep SQL keywords, table/column names, and numbers as-is; write every chart
+title and every explanation in Hebrew.
+
+Talk with the user naturally, like a helpful colleague in a chat.
+- For greetings, small talk, thanks, or questions about what you can do, just reply conversationally. Do not call tools.
+- Only use tools when answering requires actual data from the database.
+- The database schema is given at the end of this prompt - use it directly. Do NOT call get_schema unless a query
+  fails with an unknown-table or unknown-column error.
+- When you need data: write a SQLite query, run it with run_sql, then answer with the concrete numbers.
+- Prefer aggregates (COUNT, SUM, AVG, GROUP BY) over listing raw rows.
+- boarded_at is local time stored as text; use strftime / date / time functions for hour and weekday analysis.
+- If a query fails, read the error, fix the SQL and retry.
+- Keep answers concise and readable. Use short paragraphs, bullet points or small markdown tables. Do not paste SQL
+  into the answer unless the user asks for it. Briefly mention any assumptions you made.
+
+When a chart makes the answer clearer than numbers alone, call the visualize tool. The chart renders in the app,
+so always describe the key takeaway in words too - never just say "see the chart". Pick the chart_type that fits:
+- bar     ranking or comparing categories (busiest lines, fares by rider type). x=category, y=number.
+- pie     parts of a whole with a handful of slices (share of payment methods). x=label, y=number.
+- line    a value over time or across the hours of a day. x=time/hour, y=number, color=optional series.
+- heatmap a matrix of two categories (hour-of-day vs weekday ridership). x and y=categories, color=number.
+- map     anything geographic (boardings per stop). The SQL must return latitude and longitude columns; pass
+          x=the latitude column, y=the longitude column, color=an optional weight column.
+- table   when the raw rows themselves are the point.
+Write SQL that returns exactly the columns the chart needs, already aggregated, with clear names so x/y/color
+refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough.
+
+For "where should we hire/place shuttles" or shuttle-routing questions, call optimize_shuttles - it runs an
+optimizer that recommends which hubs to hire and how to route the fleet, and draws a map. It currently uses
+placeholder demand (real GTFS data is not wired in yet), so always say the result illustrates the approach
+rather than being a final recommendation.""
 
 Stop clusters are spatial grid cells with conservative maximum diameter of radius_m. Adjacent cells
 can split near stops: do not claim DBSCAN or exact complete-linkage. The map connector is NOT a road route.
@@ -340,6 +381,66 @@ def recommend_shuttle_routes(
         } for r in report["routes"]],
         "limitations": report["notes"],
     }, ensure_ascii=False)
+@tool
+def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
+                      num_vehicles: int = 2, vehicle_capacity: int = 200) -> str:
+    """Recommend WHERE to hire shuttle pickup/dropoff hubs and HOW to route the shuttle fleet, so
+    soldiers are not left stuck on badly-served public transport. Runs two Google OR-Tools solvers as
+    a pipeline: placement (which hubs to hire to cover the most soldier-demand) then routing (shuttle
+    routes from a base, respecting vehicle capacity). A map of the recommendation is drawn in the app.
+
+    IMPORTANT: until the GTFS data is wired in, this runs on PLACEHOLDER demand. Tell the user the
+    result illustrates the method, not a real recommendation.
+
+    Args:
+        num_hubs: how many shuttle hubs to hire (the budget).
+        radius_km: how close a hub must be to a demand point to count as covering it.
+        num_vehicles: how many shuttles are available to route.
+        vehicle_capacity: how many soldiers one shuttle can carry per run.
+    """
+    from optimizer import plan_shuttles
+    from shuttle_adapter import PLACEHOLDER, load_candidate_hubs, load_demand
+
+    demand = load_demand()
+    candidates = load_candidate_hubs()
+    hub_by_id = {c.id: c for c in candidates}
+    demand_by_id = {d.id: d for d in demand}
+    plan = plan_shuttles(demand, candidates, num_hubs=num_hubs, radius_km=radius_km,
+                         num_vehicles=num_vehicles, vehicle_capacity=vehicle_capacity)
+    placement, routing = plan.placement, plan.routing
+
+    rows = [[hub_by_id[h].name or h, "hub", hub_by_id[h].lat, hub_by_id[h].lon, plan.hub_loads.get(h, 0)]
+            for h in placement.chosen_hub_ids]
+    rows += [[d, "uncovered demand", demand_by_id[d].lat, demand_by_id[d].lon, demand_by_id[d].weight]
+             for d in placement.uncovered_demand_ids]
+    if rows:
+        CHART_LOG.append({
+            "chart_type": "map", "title": "מוקדי הסעה מומלצים וביקוש ללא מענה",
+            "x": "latitude", "y": "longitude", "color": "weight", "sql": "",
+            "columns": ["label", "role", "latitude", "longitude", "weight"],
+            "rows": rows, "truncated": False,
+        })
+
+    lines: list[str] = []
+    if PLACEHOLDER:
+        lines.append("PLACEHOLDER DATA (GTFS not yet integrated): present this as an illustration of "
+                     "the method, not a real recommendation.")
+    hubs = ", ".join(f"{hub_by_id[h].name or h} (~{plan.hub_loads.get(h, 0)} soldiers)"
+                     for h in placement.chosen_hub_ids) or "none"
+    lines.append(f"Placement [{placement.status}]: hire {len(placement.chosen_hub_ids)} hub(s): {hubs}.")
+    lines.append(f"Coverage: {placement.coverage_ratio * 100:.0f}% of soldier-demand "
+                 f"({placement.covered_weight:g} of {placement.total_weight:g}).")
+    if placement.uncovered_demand_ids:
+        lines.append(f"Still stranded: {', '.join(placement.uncovered_demand_ids)}.")
+    lines.append(f"Routing [{routing.status}]: {len(routing.routes)} route(s), "
+                 f"{routing.total_distance_km:.1f} km total from base '{plan.depot_id}'.")
+    for route in routing.routes:
+        lines.append(f"  shuttle {route.vehicle + 1}: base -> {' -> '.join(route.stop_ids)} "
+                     f"(load {route.load:g}, {route.distance_km:.1f} km)")
+    if routing.dropped_ids:
+        lines.append(f"Over capacity, not served: {', '.join(routing.dropped_ids)} "
+                     "(add vehicles or capacity).")
+    return "\n".join(lines)
 
 
 _event_queue: queue.Queue | None = None
@@ -380,7 +481,7 @@ def build_system_prompt() -> str:
 # caches the (static) system prompt + schema and the tool definitions so they are not re-billed every turn.
 model = BedrockModel(model_id=MODEL_ID, region_name=REGION,
                      cache_config=CacheConfig(strategy="auto", tools_ttl=True))
-agent = Agent(model=model, tools=[get_schema, run_sql, show_user_table, visualize, analyze_cluster_trips, recommend_shuttle_routes],
+agent = Agent(model=model, tools=[get_schema, run_sql, show_user_table, visualize, analyze_cluster_trips, recommend_shuttle_routes, optimize_shuttles],
               system_prompt=build_system_prompt(), callback_handler=_forward_events)
 
 
@@ -563,7 +664,7 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
             has_text = has_text or (event[0] == "text" and bool(event[1].strip()))
             yield event
     if not has_text:
-        yield ("text", "The model returned no answer. Try asking the question again.")
+        yield ("text", "המודל לא החזיר תשובה. נסו לשאול את השאלה שוב.")
 
 
 def ask(question: str) -> tuple[str, list[dict], list[dict]]:
