@@ -109,53 +109,57 @@ def classify_geographic_request(question: str) -> GeographicRequest | None:
 
 
 def format_cluster_answer(report: dict, shuttle: bool = False, display_n: int = 3) -> str:
-    """Human-focused summary: named locations and actionable counts, not raw IDs."""
+    """Human-focused Hebrew summary: named locations and actionable counts, not raw IDs.
+
+    This text is shown to the user verbatim (it bypasses the language model), so it is written
+    in Hebrew to match the rest of the app. Numbers and stop names are kept as-is.
+    """
     routes = report.get("routes", [])
     radius = report["radius_m"]
     summary = report["summary"]
     if not routes:
-        return (f"No origin → destination pairs matched at a {radius} m cluster size. "
-                "Try another date range or include same-cluster journeys.")
+        return (f"לא נמצאו זוגות מוצא ← יעד בגודל אשכול של {radius} מ'. "
+                "נסו טווח תאריכים אחר או כללו נסיעות בתוך אותו אשכול.")
 
     first = routes[0]
-    source = str(first.get('pickup_stop_name') or first.get('origin_name') or 'Unknown boarding area')
-    target = str(first.get('dropoff_stop_name') or first.get('destination_name') or 'Unknown destination')
+    source = str(first.get('pickup_stop_name') or first.get('origin_name') or 'אזור עלייה לא ידוע')
+    target = str(first.get('dropoff_stop_name') or first.get('destination_name') or 'יעד לא ידוע')
     rides = int(first['rides'])
     if shuttle:
         lines = [
-            "**Shuttle demand screening — best historical candidate**",
-            f"**Pickup:** {source}  →  **Drop-off:** {target}",
-            f"**{rides:,} ride records** along this corridor.",
-            f"**Busiest hour:** {first.get('peak_window', 'Unknown')}; "
-            f"approximately **{float(first.get('average_weekday_peak_riders_per_hour') or 0):,.1f} "
-            "riders per workday** in that hour.",
-            f"**Illustrative frequency:** {first.get('suggested_departures_per_peak_hour', '?')} "
-            f"departures/hour for a {first.get('shuttle_capacity', '?')}-seat shuttle.",
-            "These are demand-only estimates; existing bus capacity and operating costs were not measured.",
+            "**סינון ביקוש להסעות — המועמד ההיסטורי המוביל**",
+            f"**איסוף:** {source}  ←  **הורדה:** {target}",
+            f"**{rides:,} רשומות נסיעה** במסדרון הזה.",
+            f"**השעה העמוסה ביותר:** {first.get('peak_window', 'לא ידוע')}; "
+            f"כ-**{float(first.get('average_weekday_peak_riders_per_hour') or 0):,.1f} "
+            "נוסעים ביום עבודה** בשעה זו.",
+            f"**תדירות להמחשה:** {first.get('suggested_departures_per_peak_hour', '?')} "
+            f"יציאות לשעה להסעה בת {first.get('shuttle_capacity', '?')} מושבים.",
+            "אלה הערכות ביקוש בלבד; קיבולת האוטובוסים הקיימת ועלויות התפעול לא נמדדו.",
         ]
     else:
         lines = [
-            "**Most popular boarding → destination journey**",
-            f"**From:** {source}",
-            f"**To:** {target}",
-            f"**{rides:,} ride records** ({first.get('share_of_all_rides_percent', '?')}% "
-            "of rides with valid locations).",
+            "**הנסיעה הפופולרית ביותר · עלייה ← יעד**",
+            f"**ממוצא:** {source}",
+            f"**ליעד:** {target}",
+            f"**{rides:,} רשומות נסיעה** ({first.get('share_of_all_rides_percent', '?')}% "
+            "מהנסיעות עם מיקום תקין).",
         ]
     requested = min(10, max(1, int(display_n)), len(routes))
     if requested > 1:
-        lines.extend(['', f"**Top {requested} journeys**", '',
-                      '| Boarding area | Destination area | Rides |',
+        lines.extend(['', f"**{requested} הנסיעות המובילות**", '',
+                      '| אזור עלייה | אזור יעד | נסיעות |',
                       '|---|---|---:|'])
         for r in routes[:requested]:
-            origin = str(r.get('pickup_stop_name') or r.get('origin_name') or 'Unknown').replace('|', '/')
-            destination = str(r.get('dropoff_stop_name') or r.get('destination_name') or 'Unknown').replace('|', '/')
+            origin = str(r.get('pickup_stop_name') or r.get('origin_name') or 'לא ידוע').replace('|', '/')
+            destination = str(r.get('dropoff_stop_name') or r.get('destination_name') or 'לא ידוע').replace('|', '/')
             lines.append(f"| {origin} | {destination} | {int(r['rides']):,} |")
     lines.extend([
         '',
-        f"Based on **{int(summary['total_rides']):,}** rides with valid coordinates; "
-        f"cluster size **{radius} m**; "
-        f"period **{summary.get('first_date') or 'unknown'}–{summary.get('last_date') or 'unknown'}**.",
-        "The map links geographic cluster centers, not actual road paths. "
-        "Nearby stop names are approximations; records are not unique passengers.",
+        f"מבוסס על **{int(summary['total_rides']):,}** נסיעות עם קואורדינטות תקינות; "
+        f"גודל אשכול **{radius} מ'**; "
+        f"תקופה **{summary.get('first_date') or 'לא ידוע'}–{summary.get('last_date') or 'לא ידוע'}**.",
+        "המפה מקשרת בין מרכזי אשכולות גאוגרפיים, ולא מסלולי כביש בפועל. "
+        "שמות התחנות הסמוכות הם קירוב; הרשומות אינן נוסעים ייחודיים.",
     ])
     return "\n\n".join(lines)

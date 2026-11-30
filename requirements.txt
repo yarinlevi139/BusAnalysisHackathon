@@ -6,3 +6,4 @@ strands-agents>=1.0
 folium>=0.15
 psycopg[binary]>=3.2,<4
 python-dotenv>=1.0
+ortools>=9.8

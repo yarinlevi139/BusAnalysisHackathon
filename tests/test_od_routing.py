@@ -123,7 +123,7 @@ class GeographicBypassTest(unittest.TestCase):
         text = ''.join(v for kind, v in events if kind == 'text')
         self.assertEqual(self.agent_calls, [])
         self.assertEqual(self.calls[0][0], 'journeys')
-        self.assertIn('120 ride records', text)
+        self.assertIn('120 רשומות נסיעה', text)
         self.assertIn('Tel Aviv Central', text)
         self.assertIn('Ramat Gan Central', text)
         self.assertNotIn('highest ID', text)
@@ -159,7 +159,7 @@ class GeographicBypassTest(unittest.TestCase):
     def test_shuttle_bypasses_language_model(self):
         events = list(self.agent_module.ask_stream('Where should I order a 20-seat shuttle?'))
         text = ''.join(v for kind, v in events if kind == 'text')
-        self.assertIn('Shuttle demand screening', text)
+        self.assertIn('סינון ביקוש להסעות', text)
         self.assertEqual(self.calls[0][0], 'shuttles')
         self.assertEqual(self.agent_calls, [])
 

@@ -386,30 +386,30 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                f"Within-cluster rides: {summary['within_cluster_rides']:,} · "
                "Map clusters and counts refer to the displayed top journeys")
     if not routes:
-        st.info("No journeys match those filters.")
+        st.info("אין נסיעות שתואמות את המסננים האלה.")
         return
 
     left, mid, right = st.columns([2.2, 1, 1.2])
     route_by_rank = {int(r["rank"]): r for r in routes}
     selected_rank = left.selectbox(
-        "Focus on journey",
+        "התמקדות בנסיעה",
         options=list(route_by_rank),
         format_func=lambda rank: (
-            f"#{rank} {route_by_rank[rank]['pickup_stop_name']} → "
+            f"#{rank} {route_by_rank[rank]['pickup_stop_name']} ← "
             f"{route_by_rank[rank]['dropoff_stop_name']} · " +
-            (f"{route_by_rank[rank]['average_weekday_peak_riders_per_hour']:.1f} peak riders/h"
-             if is_shuttle else f"{route_by_rank[rank]['rides']:,} rides")
+            (f"{route_by_rank[rank]['average_weekday_peak_riders_per_hour']:.1f} נוסעים בשיא/שעה"
+             if is_shuttle else f"{route_by_rank[rank]['rides']:,} נסיעות")
         ),
         key=f"{key_prefix}-focus",
     )
     display_n = mid.select_slider(
-        "Top routes visible", options=list(range(1, min(10, len(routes)) + 1)),
+        "נסיעות מובילות גלויות", options=list(range(1, min(10, len(routes)) + 1)),
         value=1, key=f"{key_prefix}-visible",
-        help="Draw one route by default; reveal additional journeys if useful."
+        help="כברירת מחדל מוצגת נסיעה אחת; הציגו נסיעות נוספות לפי הצורך."
     )
     show_other_clusters = right.toggle(
-        "Other cluster dots", value=False, key=f"{key_prefix}-dots",
-        help="Show the other geographic cluster centers as very small dots."
+        "נקודות אשכולות נוספות", value=False, key=f"{key_prefix}-dots",
+        help="הצגת מרכזי האשכולות הגאוגרפיים האחרים כנקודות קטנות מאוד."
     )
     chosen = route_by_rank[selected_rank]
     displayed = list(routes[:display_n])
@@ -426,9 +426,9 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                 float(route["destination_longitude"]), float(route["destination_latitude"])),
             "color": [16, 145, 166, 235] if selected else [89, 112, 149, 105],
             "width": 2.8 if selected else 1.5,
-            "title": f"#{route['rank']} {route['origin_cluster']} → {route['destination_cluster']}",
-            "detail": (f"{route['rides']:,} passenger journeys · "
-                       "from Ride records"),
+            "title": f"#{route['rank']} {route['origin_cluster']} ← {route['destination_cluster']}",
+            "detail": (f"{route['rides']:,} נסיעות נוסעים · "
+                       "מתוך רשומות Ride"),
         })
 
     # Folium/Leaflet with OpenStreetMap tiles; no API key.
@@ -457,9 +457,9 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                 radius=2.5, color="#93a3b8", weight=1,
                 fill=True, fill_color="#93a3b8", fill_opacity=0.45,
                 tooltip=(f"{escape(str(cluster['name']))}: "
-                         f"{cluster['stop_count']} stops, "
-                         f"{cluster['boardings']:,} boardings, "
-                         f"{cluster['alightings']:,} alightings"),
+                         f"{cluster['stop_count']} תחנות, "
+                         f"{cluster['boardings']:,} עליות, "
+                         f"{cluster['alightings']:,} ירידות"),
             ).add_to(street_map)
 
     # Draw secondary connections first. All lines are just 2-3 pixels wide.
@@ -475,9 +475,9 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
             weight=3 if focused else 1.6,
             opacity=0.95 if focused else 0.5,
             tooltip=(f"#{route['rank']} "
-                     f"{escape(str(route['pickup_stop_name']))} → "
+                     f"{escape(str(route['pickup_stop_name']))} ← "
                      f"{escape(str(route['dropoff_stop_name']))} · "
-                     f"{route['rides']:,} passengers"),
+                     f"{route['rides']:,} נוסעים"),
         ).add_to(street_map)
         if not focused:
             for side in ("origin", "destination"):
@@ -490,8 +490,8 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                 ).add_to(street_map)
 
     for side, color, caption in [
-        ("origin", "#257de0", "START"),
-        ("destination", "#f47230", "END"),
+        ("origin", "#257de0", "התחלה"),
+        ("destination", "#f47230", "סיום"),
     ]:
         lat = float(chosen[f"{side}_latitude"])
         lon = float(chosen[f"{side}_longitude"])
@@ -499,7 +499,7 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
             [lat, lon], radius=7, color="white", weight=2,
             fill=True, fill_color=color, fill_opacity=1.0,
             tooltip=(f"{caption} · {escape(str(chosen[f'{side}_name']))} "
-                     f"· {chosen['rides']:,} passengers"),
+                     f"· {chosen['rides']:,} נוסעים"),
         ).add_to(street_map)
         folium.Marker(
             [lat, lon],
@@ -520,7 +520,7 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
         )
     folium.LayerControl(collapsed=True).add_to(street_map)
     _show_folium(street_map, _fallback_svg(
-        "Most popular passenger journey",
+        "הנסיעה הפופולרית ביותר",
         paths=[{"path": _curved_connection(
             float(r["origin_longitude"]), float(r["origin_latitude"]),
             float(r["destination_longitude"]), float(r["destination_latitude"])),
@@ -530,30 +530,30 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
                   "longitude": float(chosen[f"{side}_longitude"]),
                   "label": f"{caption}: {chosen[f'{side}_name'][:30]}", "color": color}
                  for side, caption, color in [
-                     ("origin", "START", "#257de0"),
-                     ("destination", "END", "#f47230"),
+                     ("origin", "התחלה", "#257de0"),
+                     ("destination", "סיום", "#f47230"),
                  ]],
     ), height=535)
-    st.caption("Blue = boarding cluster · Orange = alighting cluster · "
-               "Teal curve = selected journey. Curves connect cluster centers; "
-               "they are not physical bus routes or road paths.")
+    st.caption("כחול = אשכול עלייה · כתום = אשכול ירידה · "
+               "עקומה בטורקיז = הנסיעה הנבחרת. העקומות מחברות בין מרכזי אשכולות; "
+               "אין מדובר במסלולי אוטובוס או כבישים בפועל.")
     st.markdown(
-        f"**#{chosen['rank']} {chosen['pickup_stop_name']} → "
-        f"{chosen['dropoff_stop_name']} · {chosen['rides']:,} ride records**"
+        f"**#{chosen['rank']} {chosen['pickup_stop_name']} ← "
+        f"{chosen['dropoff_stop_name']} · {chosen['rides']:,} רשומות נסיעה**"
     )
     if is_shuttle:
         st.info(
-            f"Suggested pickup: **{chosen['pickup_stop_name']}** (nearby stop {chosen['pickup_stop_id'] or 'unknown'}) "
-            f"→ dropoff: **{chosen['dropoff_stop_name']}** (nearby stop {chosen['dropoff_stop_id'] or 'unknown'}). "
-            f"Peak **{chosen['peak_window']}**, average **{chosen['average_weekday_peak_riders_per_hour']:.1f} "
-            f"riders/hour**; demo estimate: **{chosen['suggested_departures_per_peak_hour']} "
-            f"departures/hour** for {chosen['shuttle_capacity']}-seat shuttles. "
-            "Demand-only screening; existing transit supply and vehicle capacity were not assessed."
+            f"איסוף מומלץ: **{chosen['pickup_stop_name']}** (תחנה סמוכה {chosen['pickup_stop_id'] or 'לא ידוע'}) "
+            f"← הורדה: **{chosen['dropoff_stop_name']}** (תחנה סמוכה {chosen['dropoff_stop_id'] or 'לא ידוע'}). "
+            f"שיא **{chosen['peak_window']}**, ממוצע **{chosen['average_weekday_peak_riders_per_hour']:.1f} "
+            f"נוסעים/שעה**; הערכה להמחשה: **{chosen['suggested_departures_per_peak_hour']} "
+            f"יציאות/שעה** להסעות בנות {chosen['shuttle_capacity']} מושבים. "
+            "סינון ביקוש בלבד; היצע התחבורה הקיים וקיבולת הרכבים לא נבחנו."
         )
     else:
-        st.caption(f"Pickup: {chosen['pickup_stop_name']} → "
-                   f"dropoff: {chosen['dropoff_stop_name']} · "
-                   "Nearest named stops are suggestions, not verified boarding positions")
+        st.caption(f"איסוף: {chosen['pickup_stop_name']} ← "
+                   f"הורדה: {chosen['dropoff_stop_name']} · "
+                   "התחנות הסמוכות הן הצעה, לא נקודות עלייה מאומתות")
 
     # Focused end-user presentation: real named stops, actual demand, and only
     # what matters to the question. Cluster IDs, GPS, and all-stop data are NOT
@@ -562,20 +562,20 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
     if display_count > 1:
         if is_shuttle:
             items = [{
-                "Boarding stop (nearby)": r["pickup_stop_name"],
-                "Destination stop (nearby)": r["dropoff_stop_name"],
-                "Busiest hour": r["peak_window"],
-                "Avg. riders at peak": round(float(r["average_weekday_peak_riders_per_hour"]), 1),
-                "Departures/hour (estimate)": r["suggested_departures_per_peak_hour"],
+                "תחנת עלייה (סמוכה)": r["pickup_stop_name"],
+                "תחנת יעד (סמוכה)": r["dropoff_stop_name"],
+                "השעה העמוסה": r["peak_window"],
+                "נוסעים בממוצע בשיא": round(float(r["average_weekday_peak_riders_per_hour"]), 1),
+                "יציאות/שעה (הערכה)": r["suggested_departures_per_peak_hour"],
             } for r in routes[:display_count]]
-            st.markdown(f"**Top {display_count} shuttle candidates**")
+            st.markdown(f"**{display_count} מועמדות ההסעה המובילות**")
         else:
             items = [{
-                "Boarding area (nearby stop)": r["pickup_stop_name"],
-                "Destination area (nearby stop)": r["dropoff_stop_name"],
-                "Recorded rides": r["rides"],
+                "אזור עלייה (תחנה סמוכה)": r["pickup_stop_name"],
+                "אזור יעד (תחנה סמוכה)": r["dropoff_stop_name"],
+                "נסיעות שנרשמו": r["rides"],
             } for r in routes[:display_count]]
-            st.markdown(f"**Top {display_count} passenger journeys**")
+            st.markdown(f"**{display_count} נסיעות הנוסעים המובילות**")
         st.dataframe(pd.DataFrame(items), hide_index=True, use_container_width=True)
     if st.session_state.get("developer_mode", False):
         with st.expander("Technical cluster details · developer only", expanded=False):
@@ -588,9 +588,9 @@ def _od_map(spec: dict, key_prefix: str = "map") -> None:
             } for c in clusters]), hide_index=True, use_container_width=True)
 
     if int(radius_m) != int(original["radius_m"]):
-        st.caption("The map and tables were recalculated for the selected cluster diameter. "
-                   "The chatbot's written summary refers to its original cluster diameter.")
-    st.caption("Ride records with valid origin and destination coordinates; locations are geographically grouped.")
+        st.caption("המפה והטבלאות חושבו מחדש לקוטר האשכול שנבחר. "
+                   "הסיכום הכתוב של הצ'אט מתייחס לקוטר האשכול המקורי שלו.")
+    st.caption("רשומות נסיעה עם קואורדינטות מוצא ויעד תקינות; המיקומים מקובצים גאוגרפית.")
 
 
 
@@ -641,9 +641,9 @@ def render_chart(spec: dict, chart_key: str = "map") -> None:
             rows = data.get("routes", [])[:3]
             if rows:
                 st.dataframe(pd.DataFrame([{
-                    "Boarding area": r.get("pickup_stop_name", "Unknown"),
-                    "Destination": r.get("dropoff_stop_name", "Unknown"),
-                    "Recorded rides": r.get("rides", 0),
+                    "אזור עלייה": r.get("pickup_stop_name", "לא ידוע"),
+                    "יעד": r.get("dropoff_stop_name", "לא ידוע"),
+                    "נסיעות שנרשמו": r.get("rides", 0),
                 } for r in rows]), hide_index=True, use_container_width=True)
         else:
             try:

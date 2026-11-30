@@ -153,6 +153,15 @@ def _named_stops() -> list[tuple]:
     return result
 
 
+def stop_catalog() -> list[tuple]:
+    """Public: the national "Stops" reference catalog as (stopId, name, city, lat, lon).
+
+    Only stops with valid Israel-range coordinates are returned. This is the seam the shuttle
+    adapter uses to turn real transit stops into candidate shuttle hubs.
+    """
+    return _named_stops()
+
+
 def _named_nearby(stops: list[tuple], lat: float, lon: float, radius_m: int):
     # Grid-binned ride coordinates might differ slightly from GTFS station coords;
     # nearest station is a SUGGESTION, not necessarily the boarding ID of all rides.

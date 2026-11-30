@@ -56,9 +56,9 @@ class PresentationTest(unittest.TestCase):
             ]}
         answer = format_cluster_answer(report, display_n=req.display_n)
         self.assertIn('Tel Aviv', answer)
-        self.assertIn('350 ride records', answer)
+        self.assertIn('350 רשומות נסיעה', answer)
         self.assertNotIn('Haifa', answer)
-        self.assertNotIn('| Boarding area', answer)
+        self.assertNotIn('| אזור עלייה', answer)
 
     def test_explicit_top_n_is_honored(self):
         self.assertEqual(classify_geographic_request('Show top 7 most popular journeys').display_n, 7)

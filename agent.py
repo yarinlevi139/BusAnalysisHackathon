@@ -91,9 +91,9 @@ Write SQL that returns exactly the columns the chart needs, already aggregated, 
 refer to real result columns. Give every chart a short, specific title. One chart per answer is usually enough.
 
 For "where should we hire/place shuttles" or shuttle-routing questions, call optimize_shuttles - it runs an
-optimizer that recommends which hubs to hire and how to route the fleet, and draws a map. It currently uses
-placeholder demand (real GTFS data is not wired in yet), so always say the result illustrates the approach
-rather than being a final recommendation.""
+optimizer that recommends which hubs to hire and how to route the fleet, and draws a map. Demand and candidate
+hubs now come from the real "Ride"/"Stops" data, but routing distances are straight-line (GTFS travel times are
+not wired in yet), so present the result as a demand-based screening of the approach, not a final operational plan.
 
 Stop clusters are spatial grid cells with conservative maximum diameter of radius_m. Adjacent cells
 can split near stops: do not claim DBSCAN or exact complete-linkage. The map connector is NOT a road route.
@@ -320,7 +320,7 @@ def analyze_cluster_trips(
                                           date_from=date_from, date_to=date_to)
     except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
         return f"Geographic analysis failed: {err}"
-    _log_geo_report(report, "Most popular passenger journeys in Israel")
+    _log_geo_report(report, "הנסיעות הפופולריות ביותר בישראל")
     return json.dumps({
         "map_rendered_in_chat": True,
         "summary": report["summary"],
@@ -362,7 +362,7 @@ def recommend_shuttle_routes(
                                         date_from=date_from, date_to=date_to)
     except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
         return f"Shuttle screening failed: {err}"
-    _log_geo_report(report, "Potential shuttle corridors · RDS ride records")
+    _log_geo_report(report, "מסדרונות הסעה פוטנציאליים · רשומות נסיעה")
     return json.dumps({
         "map_rendered_in_chat": True,
         "mode": "preliminary shuttle screening using RDS Ride records",
@@ -389,8 +389,9 @@ def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
     a pipeline: placement (which hubs to hire to cover the most soldier-demand) then routing (shuttle
     routes from a base, respecting vehicle capacity). A map of the recommendation is drawn in the app.
 
-    IMPORTANT: until the GTFS data is wired in, this runs on PLACEHOLDER demand. Tell the user the
-    result illustrates the method, not a real recommendation.
+    Demand (where soldiers board, weighted by Ride records) and candidate hubs (existing "Stops")
+    come from the real database. Routing distances are still straight-line (GTFS travel times not
+    wired in yet), so present the output as a demand-based screening, not a final operational plan.
 
     Args:
         num_hubs: how many shuttle hubs to hire (the budget).
@@ -402,7 +403,7 @@ def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
     from shuttle_adapter import PLACEHOLDER, load_candidate_hubs, load_demand
 
     demand = load_demand()
-    candidates = load_candidate_hubs()
+    candidates = load_candidate_hubs(demand=demand, radius_km=radius_km)
     hub_by_id = {c.id: c for c in candidates}
     demand_by_id = {d.id: d for d in demand}
     plan = plan_shuttles(demand, candidates, num_hubs=num_hubs, radius_km=radius_km,
@@ -425,6 +426,9 @@ def optimize_shuttles(num_hubs: int = 3, radius_km: float = 1.5,
     if PLACEHOLDER:
         lines.append("PLACEHOLDER DATA (GTFS not yet integrated): present this as an illustration of "
                      "the method, not a real recommendation.")
+    else:
+        lines.append("Demand and hubs are from real Ride/Stops data; routing uses straight-line "
+                     "distances (no GTFS travel times yet). Present this as a demand screening.")
     hubs = ", ".join(f"{hub_by_id[h].name or h} (~{plan.hub_loads.get(h, 0)} soldiers)"
                      for h in placement.chosen_hub_ids) or "none"
     lines.append(f"Placement [{placement.status}]: hire {len(placement.chosen_hub_ids)} hub(s): {hubs}.")
@@ -638,20 +642,20 @@ def ask_stream(question: str) -> Iterator[tuple[str, str]]:
                     shuttle_capacity=request.capacity,
                     date_from=request.date_from, date_to=request.date_to,
                 )
-                title = "Potential shuttle corridors · live Ride records"
+                title = "מסדרונות הסעה פוטנציאליים · רשומות נסיעה חיות"
             else:
                 report = calculate_cluster_routes(
                     radius_m=request.radius_m, top_n=request.top_n,
                     include_local=request.include_local,
                     date_from=request.date_from, date_to=request.date_to,
                 )
-                title = "Most popular origin → destination passenger journeys"
+                title = "נסיעות הנוסעים הפופולריות ביותר · מוצא ← יעד"
             _log_geo_report(report, title, display_rows=request.display_n)
             yield ("text", format_cluster_answer(report, shuttle=request.mode == "shuttles",
                                                   display_n=request.display_n))
         except (ValueError, psycopg.Error, DatabaseConfigurationError, OSError, KeyError) as err:
-            yield ("text", f"Geographic journey analysis failed: {err}. "
-                           "No journey ranking has been calculated.")
+            yield ("text", f"ניתוח הנסיעות הגאוגרפי נכשל: {err}. "
+                           "לא חושב דירוג נסיעות.")
         return
 
     has_text = False
